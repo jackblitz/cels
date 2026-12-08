@@ -1,13 +1,13 @@
 # CELS Documentation Roadmap
 
-Welcome to the official documentation for **CELS** (Composition, Evaluation, Lifecycle, and State) — a high-performance reactive composition engine for ANSI C99.
+Welcome to the documentation for **CELS 1.0** (**C**omposition, **E**valuation, **L**ifecycle, and **S**tate) — a zero-dependency declarative reactive composition and language-ergonomics library for strict ISO C99 (`#include <cels/cels.h>`, CMake target `Cel::Cels`).
 
-This documentation is organized into three distinct tiers based on your needs:
+This documentation is organized into three tiers:
 
 ```
                               ┌───────────────────────────┐
                               │     ROOT README.md        │
-                              │    (The Landing Page)     │
+                              │   (Overview & Quickstart) │
                               └─────────────┬─────────────┘
                                             │
                ┌────────────────────────────┼────────────────────────────┐
@@ -23,62 +23,54 @@ This documentation is organized into three distinct tiers based on your needs:
 
 ## 1. Developer Guides (`docs/guides/`)
 
-Practical, snippet-heavy, task-oriented guides designed to take you from a blank file to building complex reactive applications.
+Practical, code-first guides taking you from a blank C99 file to multi-session reactive applications.
 
 | Guide | Description | Key Concepts |
 | :--- | :--- | :--- |
-| **[`01-getting-started.md`](guides/01-getting-started.md)** | Build your first CELS application in under 5 minutes. | CMake `cels_add_application`, minimal host loop, `CEL_App`. |
-| **[`02-compositions-and-tree.md`](guides/02-compositions-and-tree.md)** | Structure hierarchical component trees and handle dynamic branches. | Compositions vs. Composables, passing props, `if/else` control flow, multi-file translation units. |
-| **[`03-reactive-state.md`](guides/03-reactive-state.md)** | Master reactive state management and State Hoisting. | `cel_state`, `Cel.State.Watch(ptr)`, `cel_mutate(ptr)`, zero string IDs, double-buffering mental model, `cel_remember`. |
-| **[`04-lifecycles.md`](guides/04-lifecycles.md)** | Automate native hardware and OS resource management. | `CEL_Lifecycle`, `mount` and `unmount` blocks, GPU buffers, audio voices, reverse-order teardown. |
-| **[`05-tasks-and-coroutines.md`](guides/05-tasks-and-coroutines.md)** | Write non-blocking multi-step procedural workflows. | `CEL_Task`, `cel_wait(ms)`, `cel_yield()`, guaranteed `cancel { ... }` unmount teardown. |
-| **[`06-transitions-and-motion.md`](guides/06-transitions-and-motion.md)** | Implement smooth visual motion and continuous interpolation. | `cel_transition()`, in-flight retargeting, 0% CPU idle, built-in easing curves (`CEL_EASE_OUT_QUAD`). |
-| **[`07-hot-reloading.md`](guides/07-hot-reloading.md)** | Set up live DLL code reloading without losing runtime state. | Sub-50ms hot swaps, host runtime checks, shadow-copying, state retention. |
-| **[`08-events-signals-broadcasts.md`](guides/08-events-signals-broadcasts.md)** | Master discrete events, session signals, and engine-wide broadcasts. | `cel_event` / `cel_listen` tree bubbling, `cel_signal` / `cel_connect` cross-session delivery, `cel_broadcast` / `cel_bind` thread-safe bus, non-blocking task awaiting (`cel_wait_for`, `cel_wait_for_timeout`). |
+| **[01-getting-started.md](guides/01-getting-started.md)** | Configure CMake, link `Cel::Cels`, and run your first reactive tree. | `FetchContent`, `Cel::Cels`, `cel_auto CelSession`, `Cel.Session.step`. |
+| **[02-compositions-and-tree.md](guides/02-compositions-and-tree.md)** | Structure hierarchical trees, pass memoized props, and key branches. | `CelComposition`, `CelComposable`, `cel_key`, `CelContext` / `CelProvider`, Top-Down order. |
+| **[03-reactive-state.md](guides/03-reactive-state.md)** | Master double-buffered State Hoisting and narrow leaf subscriptions. | `CelData`, `cel_state(T)`, `Cel.State.watch(ptr)`, `cel_mutate(ptr)`, `cel_remember`. |
+| **[04-lifecycles.md](guides/04-lifecycles.md)** | Bind native OS, GPU, and socket resources to topological mount lifetimes. | `onAttach`, `onEnter`, `onExit(childCount)`, `onDetach` (LIFO), `CelLifecycle`. |
+| **[05-tasks-and-coroutines.md](guides/05-tasks-and-coroutines.md)** | Write non-blocking multi-step asynchronous workflows with stackful fibers. | `CelTask`, `cel_task`, `cel_run`, `cel_cancel`, `cel_wait(ms)`, `cel_yield()`, `cel_await`. |
+| **[06-transitions-and-motion.md](guides/06-transitions-and-motion.md)** | Ease visual scalars toward authoritative state with 0% idle overhead. | `cel_transition`, mid-flight retargeting, deterministic `dtMs`, 12 pure-C99 curves. |
+| **[07-c99-ergonomics-arenas-and-data.md](guides/07-c99-ergonomics-arenas-and-data.md)** | Use CELS's everyday C99 ergonomics, bump arenas, reflection, and state migration. | `CelArena` / `CelRetain` / `CelSlabArena`, `CelString.format`, `CelData` / `CelInit`, `CelSlotPool`, `CelError`, `<cels/cels.hpp>`, `visitStates` / `hydrateState`. |
+| **[08-events-signals-broadcasts.md](guides/08-events-signals-broadcasts.md)** | Coordinate intra-session signals, cross-thread broadcasts, and task awaits. | 2-tier `cel_signal` / `cel_connect` & `cel_broadcast` / `cel_subscribe`, `CelEngine`, `cel_await`. |
 
 ---
 
 ## 2. Systems Architecture (`docs/architecture/`)
 
-Deep-dive technical specifications explaining the low-level engine mechanics, memory geometries, cache alignment, and algorithmic complexity.
+Low-level specifications covering memory layout, cache-line alignment, asymptotic complexity, and concurrency invariants.
 
 | Architecture Deep-Dive | Description | Engineering Highlights |
 | :--- | :--- | :--- |
-| **[`slot-table-architecture.md`](architecture/slot-table-architecture.md)** | Contiguous memory slab partitioning and dual gap buffer mechanics. | 64-byte L1 cache alignment, zero-malloc guarantee, `CelsSlotGroup` 32-byte packing, address-stable slots. |
-| **[`recomposition-reconciler.md`](architecture/recomposition-reconciler.md)** | Invalidation queues and $\mathcal{O}(1)$ subtree bypass. | Dirty bit propagation, logical cursor jumping, in-place sibling reordering via `memmove`, dead branch pruning. |
-| **[`double-buffering-model.md`](architecture/double-buffering-model.md)** | Lock-free reads and double-buffered transaction pipelines. | Front vs back buffer staging, atomic frame boundary publish, `CelsStateHeader` pointer metadata extraction. |
-| **[`fiber-coroutine-mechanics.md`](architecture/fiber-coroutine-mechanics.md)** | Stack-preserving cooperative fiber coroutines. | Platform fiber ABIs (Win32 Fibers & POSIX `ucontext_t`), non-blocking monotonic deadlines, unmount cancellation. |
-| **[`dynamic-hot-reload-engine.md`](architecture/dynamic-hot-reload-engine.md)** | Live code swapping without process restarts. | Windows DLL lock evasion via shadow-copying, PE image validation, TLS session sync, slot schema evolution on struct resize. |
+| **[slot-table-architecture.md](architecture/slot-table-architecture.md)** | ~2 KiB `CelSession` control block, `CelMem` partitioning, and gap-buffer tables. | 64-byte cache-line alignment, 32-byte `CelSlotGroup`, nonmoving `dataArena`, freestanding static slabs. |
+| **[recomposition-reconciler.md](architecture/recomposition-reconciler.md)** | Upward invalidation, $O(1)$ subtree skipping, and zero-`malloc` sibling moves. | Parameter `memcmp` memoization, `reorderScratch` block relocation, LIFO pruning, bounded convergence. |
+| **[double-buffering-model.md](architecture/double-buffering-model.md)** | Lock-free front-buffer reads, staged mutations, and state schema evolution. | 32-byte `CelStateHeader`, `memcmp` dirty publish, `visitStates` / `hydrateState`, `CelSchema` migration, `CelTransactionBatch`. |
+| **[fiber-coroutine-mechanics.md](architecture/fiber-coroutine-mechanics.md)** | Stackful cooperative coroutines behind an opaque C99 platform firewall. | Private `src/platform/fiber_platform.c`, `CELS_ENABLE_TASKS`, deterministic `elapsedClockMs` deadlines, unmount cancellation. |
 
 ---
 
 ## 3. Reference & Standards (`docs/reference/`)
 
-Exhaustive lookups, API cheat sheets, mathematical specifications, and coding standards.
+Complete symbol tables, ISO C99 coding standards, and mathematical specifications.
 
 | Reference Document | Description | Highlights |
 | :--- | :--- | :--- |
-| **[`api-cheat-sheet.md`](reference/api-cheat-sheet.md)** | Single-page lookup of all CELS macros, functions, and scopes. | Categorized by tier: Tier 1 (`CEL_`), Tier 2 (`cel_`), Tier 3 (`cels_` / `Cels`). Includes allowed calling scopes and signatures. |
-| **[`coding-standards-c99.md`](reference/coding-standards-c99.md)** | Strict ANSI C99 coding standards and portability conventions. | Macro comma safety, compound literal rules `((Type){...})`, struct alignment, naming conventions. |
-| **[`motion-spec.md`](reference/motion-spec.md)** | Mathematical foundations of temporal motion and physics. | Algebraic formulas for all 12 easing curves, boundary velocity derivatives, analytical solutions for damped harmonic springs ($m\ddot{x} + c\dot{x} + kx = 0$), cubic Bézier root finding. |
+| **[api-cheat-sheet.md](reference/api-cheat-sheet.md)** | Single-page lookup of all CELS 1.0 symbols organized by the 4-Zone Grammar. | Zone 1 (`CelPascalCase`), Zone 2 (`Cel.*` services), Zone 3 (`cel_snake_case`), Zone 4 (`onAttach`..`onDetach`), `<cels/cels.hpp>`. |
+| **[coding-standards-c99.md](reference/coding-standards-c99.md)** | Authoritative ISO C99 portability, memory, `< 500`-LOC, and reactivity rules. | Strict `-std=c99 -Wpedantic -Werror`, struct padding discipline, `CelArena` lifetime rules, dual-config verification. |
+| **[motion-spec.md](reference/motion-spec.md)** | Mathematical specification for easing curves, retargeting, and harmonic springs. | Exact formulas for all 12 pure-C99 curves, $C^0$ vs $C^1$ continuity, analytical spring ODE regimes, zero-idle epsilon bounds. |
 
 ---
 
 ## Suggested Reading Paths
 
-### 🚀 "I want to build an application or game UI"
-1. Read **[`guides/01-getting-started.md`](guides/01-getting-started.md)** to configure CMake and build the host.
-2. Read **[`guides/02-compositions-and-tree.md`](guides/02-compositions-and-tree.md)** to understand how to structure your UI components.
-3. Read **[`guides/03-reactive-state.md`](guides/03-reactive-state.md)** to hoist state and make your UI reactive.
-4. Keep the **[`reference/api-cheat-sheet.md`](reference/api-cheat-sheet.md)** open as a quick lookup.
+### Building a C99 Application, Tool, or Terminal UI
+1. Start with **[01-getting-started.md](guides/01-getting-started.md)** and **[07-c99-ergonomics-arenas-and-data.md](guides/07-c99-ergonomics-arenas-and-data.md)**.
+2. Read **[02-compositions-and-tree.md](guides/02-compositions-and-tree.md)** and **[03-reactive-state.md](guides/03-reactive-state.md)** to structure your UI and state.
+3. Keep **[api-cheat-sheet.md](reference/api-cheat-sheet.md)** open as a quick lookup.
 
-### ⚙️ "I want to understand the engine internals and performance guarantees"
-1. Read **[`architecture/slot-table-architecture.md`](architecture/slot-table-architecture.md)** for memory slab layout and gap buffers.
-2. Read **[`architecture/recomposition-reconciler.md`](architecture/recomposition-reconciler.md)** for the $\mathcal{O}(1)$ subtree skipping reconciler.
-3. Read **[`architecture/double-buffering-model.md`](architecture/double-buffering-model.md)** for thread safety and atomic frame publication.
-4. Read **[`architecture/dynamic-hot-reload-engine.md`](architecture/dynamic-hot-reload-engine.md)** for hot reloading and schema evolution.
-
-### ⏱️ "I need smooth animations, timers, or network flows"
-1. Read **[`guides/06-transitions-and-motion.md`](guides/06-transitions-and-motion.md)** for `cel_transition` and easing.
-2. Read **[`guides/05-tasks-and-coroutines.md`](guides/05-tasks-and-coroutines.md)** for `CEL_Task` and async coroutines.
-3. Consult **[`reference/motion-spec.md`](reference/motion-spec.md)** for the underlying mathematical models.
+### Studying Runtime Internals & Embedded / Engine Integration
+1. Read **[slot-table-architecture.md](architecture/slot-table-architecture.md)** and **[recomposition-reconciler.md](architecture/recomposition-reconciler.md)**.
+2. Read **[double-buffering-model.md](architecture/double-buffering-model.md)** for state migration hooks and `CelTransactionBatch` backend staging.
+3. Review **[coding-standards-c99.md](reference/coding-standards-c99.md)** and the root **[README.md](../README.md)** for build flags and freestanding configuration.

@@ -1,235 +1,270 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
-#include "cels.h"
-#include "cli/test_cli.h"
 
 #include <assert.h>
-#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <cels/cels.h>
+#include "cli/test_cli.h"
+
+/* Compile-time verification that CelSession & CelEngine sit safely on any C thread stack */
+CEL_STATIC_ASSERT(sizeof(CelSession) <= 4096u, test_cel_session_stack_safe_4k);
+CEL_STATIC_ASSERT(sizeof(CelEngine) <= 4096u, test_cel_engine_stack_safe_4k);
+
+CelData(SlabCounterState,
+    (int32_t, count, 42),
+    (bool,    active, true)
+);
+
+static int             s_slabAutoDetachCount = 0;
+static SlabCounterState *s_slabCapturedState = NULL;
+
+CelComposable(SlabChildItem, int32_t, idx) {
+    int32_t *slot = cel_remember(int32_t, idx * 10);
+    assert(slot != NULL);
+    assert(*slot == idx * 10);
+}
+
+CelComposition(SlabSmokeRoot) {
+    onDetach {
+        s_slabAutoDetachCount += 1;
+    }
+    s_slabCapturedState = cel_state(SlabCounterState);
+    assert(s_slabCapturedState != NULL);
+    for (int32_t i = 0; i < 4; ++i) {
+        cel_key(CelKeyIndex(CEL_ID("SlabChildItem"), (uint64_t)i)) {
+            SlabChildItem(i);
+        }
+    }
+}
+
+CelComposition(SlabOverflowRoot) {
+    for (uint32_t i = 0u; i < 12u; ++i) {
+        cel_key(CelKeyIndex(CEL_ID("OverflowItem"), (uint64_t)i)) {
+            SlabChildItem((int32_t)i);
+        }
+    }
+}
 
 static void TestDefaultSlab(void) {
-    CelsSession session;
-    CelsSessionInit(&session, NULL);
+    CelSession session = {0};
+    assert(Cel.Session.createDefault(&session) == CEL_OK);
+    assert(session.magic == CEL_SESSION_MAGIC);
+    assert(session.profile == CEL_PROFILE_APP_1M);
+    assert(session.ownsMem == true);
+    assert(session.maxGroups == 2048u);
+    assert(session.maxSlots == 2048u);
+    assert(session.maxStates == 512u);
+    assert(session.maxCleanups == 2048u);
+    assert(session.dataArena != NULL);
+    assert(session.dataArenaSize >= CEL_KB(128));
+    assert((((uintptr_t)session.dataArena) % 64u) == 0u);
 
-    assert(session.slab != NULL);
-    assert(session.slabSize == CELS_DEFAULT_SLAB_SIZE);
-    assert(session.slabSize == CELS_SLAB_512K);
-    assert(session.maxGroups == 4096);
-    assert(session.maxSlots == 4096);
-    assert(session.ownsSlab == true);
-    assert(((uintptr_t)session.slab % CELS_CACHE_LINE_SIZE) == 0);
+    Cel.Session.drop(&session);
+    assert(session.magic == 0u);
+    assert(session.dataArena == NULL);
 
-    /* Verify size of groups, slots, and arena */
-    assert(session.dataArenaSize == (CELS_SLAB_512K - 4096 * sizeof(CelsSlotGroup) - 4096 * sizeof(CelsSlotAllocation)));
-
-    CelsSessionDestroy(&session);
-    assert(session.slab == NULL);
+    /* Zero-capacity CEL_PROFILE_CUSTOM kwargs also defaults to APP_1M */
+    assert(Cel.Session.create(&session, .profile = CEL_PROFILE_CUSTOM) == CEL_OK);
+    assert(session.magic == CEL_SESSION_MAGIC);
+    assert(session.profile == CEL_PROFILE_APP_1M);
+    assert(session.maxGroups == 2048u);
+    Cel.Session.drop(&session);
+    assert(session.magic == 0u);
 }
 
-static void TestL1Profiles(void) {
-    CelsSession s;
+static void TestCanonicalCapacityProfiles(void) {
+    typedef struct ProfileExpectation {
+        CelProfile profile;
+        uint32_t   maxGroups;
+        uint32_t   maxSlots;
+        uint32_t   maxStates;
+        uint32_t   maxCleanups;
+    } ProfileExpectation;
 
-    CelsSessionInit(&s, &(CelsSessionConfig){ .slabSize = CELS_SLAB_16K });
-    assert(s.slabSize == CELS_SLAB_16K);
-    assert(s.maxGroups == 128);
-    assert(s.maxSlots == 128);
-    assert(((uintptr_t)s.slab % CELS_CACHE_LINE_SIZE) == 0);
-    CelsSessionDestroy(&s);
+    static const ProfileExpectation k_profiles[4] = {
+        { CEL_PROFILE_MICRO_16K,   32u,   48u,    8u,   32u },
+        { CEL_PROFILE_TUI_256K,   512u,  512u,  128u,  512u },
+        { CEL_PROFILE_APP_1M,    2048u, 2048u,  512u, 2048u },
+        { CEL_PROFILE_GAME_8M,   8192u, 8192u, 2048u, 8192u }
+    };
 
-    CelsSessionInit(&s, &(CelsSessionConfig){ .slabSize = CELS_SLAB_32K });
-    assert(s.slabSize == CELS_SLAB_32K);
-    assert(s.maxGroups == 256);
-    assert(s.maxSlots == 256);
-    assert(((uintptr_t)s.slab % CELS_CACHE_LINE_SIZE) == 0);
-    CelsSessionDestroy(&s);
+    for (size_t i = 0u; i < 4u; ++i) {
+        cel_auto CelSession s = {0};
+        assert(Cel.Session.create(&s, .profile = k_profiles[i].profile) == CEL_OK);
+        assert(s.profile == k_profiles[i].profile);
+        assert(s.maxGroups == k_profiles[i].maxGroups);
+        assert(s.maxSlots == k_profiles[i].maxSlots);
+        assert(s.maxStates == k_profiles[i].maxStates);
+        assert(s.maxCleanups == k_profiles[i].maxCleanups);
+        assert((((uintptr_t)s.dataArena) % 64u) == 0u);
 
-    CelsSessionInit(&s, &(CelsSessionConfig){ .slabSize = CELS_SLAB_48K });
-    assert(s.slabSize == CELS_SLAB_48K);
-    assert(s.maxGroups == 384);
-    assert(s.maxSlots == 384);
-    assert(((uintptr_t)s.slab % CELS_CACHE_LINE_SIZE) == 0);
-    CelsSessionDestroy(&s);
-
-    CelsSessionInit(&s, &(CelsSessionConfig){ .slabSize = CELS_SLAB_64K });
-    assert(s.slabSize == CELS_SLAB_64K);
-    assert(s.maxGroups == 512);
-    assert(s.maxSlots == 512);
-    assert(((uintptr_t)s.slab % CELS_CACHE_LINE_SIZE) == 0);
-    CelsSessionDestroy(&s);
-
-    CelsSessionInit(&s, &(CelsSessionConfig){ .slabSize = CELS_SLAB_128K });
-    assert(s.slabSize == CELS_SLAB_128K);
-    assert(s.maxGroups == 1024);
-    assert(s.maxSlots == 1024);
-    assert(CelsGetSlabSize(&s) == CELS_SLAB_128K);
-    assert(CelsGetMaxGroups(&s) == 1024);
-    CelsSessionDestroy(&s);
-
-    CelsSessionInit(&s, &(CelsSessionConfig){ .slabSize = CELS_SLAB_256K });
-    assert(s.slabSize == CELS_SLAB_256K);
-    assert(s.maxGroups == 2048);
-    assert(s.maxSlots == 2048);
-    CelsSessionDestroy(&s);
-
-    CelsSessionInit(&s, &(CelsSessionConfig){ .slabSize = CELS_SLAB_1M });
-    assert(s.slabSize == CELS_SLAB_1M);
-    assert(s.maxGroups == 8192);
-    assert(s.maxSlots == 8192);
-    CelsSessionDestroy(&s);
-}
-
-static void TestZeroAllocUserSlab(void) {
-    CEL_SLAB(userBuffer, CELS_SLAB_32K);
-    assert(((uintptr_t)userBuffer % CELS_CACHE_LINE_SIZE) == 0);
-
-    CelsSession session;
-    CelsSessionInit(&session, &(CelsSessionConfig){
-        .slab = userBuffer,
-        .slabSize = sizeof(userBuffer),
-    });
-
-    assert(session.slab == (void *)userBuffer);
-    assert(session.ownsSlab == false);
-    assert(session.slabSize == sizeof(userBuffer));
-    assert(session.maxGroups == 256);
-
-    CelsSessionDestroy(&session);
-    /* userBuffer is untouched, not freed */
-    assert(session.slab == NULL);
-}
-
-static void SmallChild(int i) {
-    CelsSession *sess = CelsGetCurrentSession();
-    if (CelsEnterComposable(sess, CelsKeyIndex(CEL_ID("Child"), (uint64_t)i))) {
-        int *val = cel_remember(int, i);
-        (void)val;
-    }
-    CelsExitGroup(sess);
-}
-
-CEL_Composition(SmallTreeApp, void *userData) {
-    (void)userData;
-    for (int i = 0; i < 15; ++i) {
-        SmallChild(i);
+        assert(Cel.Session.attachRoot(&s, CEL_ID("SlabSmokeRoot"), SlabSmokeRoot, NULL) == CEL_OK);
+        assert(Cel.Session.step(&s, 16.0f) == CEL_OK);
+        assert(s_slabCapturedState != NULL && s_slabCapturedState->count == 42);
     }
 }
 
-static void TestGroupCapacityExceeded(void) {
-    /* Create a session with maxGroups = 16 (1 root + 15 children fills it completely) */
-    CEL_SLAB(buf, 4096);
-    CelsSession s;
-    CelsSessionInit(&s, &(CelsSessionConfig){
-        .slab = buf,
-        .slabSize = sizeof(buf),
-        .maxGroups = 16
-    });
-    cel_attach(&s, SmallTreeApp);
+static void TestZeroHeapStaticByteArraySlab(void) {
+    CEL_ALIGN64 static uint8_t s_staticSlab[CEL_KB(32)];
+    assert((((uintptr_t)s_staticSlab) % 64u) == 0u);
 
-    assert(s.maxGroups == 16);
-    CelsResult res = CelsSessionRecompose(&s);
-    assert(res == CELS_OK);
-    assert(CelsGetLogicalGroupCount(&s) == 16);
+    s_slabAutoDetachCount = 0;
+    s_slabCapturedState   = NULL;
 
-    CelsSessionDestroy(&s);
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        CelSession s = {0};
+        assert(Cel.Session.create(
+                   &s,
+                   .profile   = CEL_PROFILE_CUSTOM,
+                   .slab      = s_staticSlab,
+                   .slabBytes = sizeof(s_staticSlab)) == CEL_OK);
+
+        assert(s.mem.mode == (uint32_t)CEL_MEM_SLAB);
+        assert(s.mem.base == s_staticSlab);
+        assert(s.mem.capacity == sizeof(s_staticSlab));
+        assert(s.dataArena >= s_staticSlab);
+        assert((s.dataArena + s.dataArenaSize) <= (s_staticSlab + sizeof(s_staticSlab)));
+        assert((((uintptr_t)s.dataArena) % 64u) == 0u);
+
+        assert(Cel.Session.attachRoot(&s, CEL_ID("StaticRoot"), SlabSmokeRoot, NULL) == CEL_OK);
+        assert(Cel.Session.step(&s, 16.0f) == CEL_OK);
+        assert(s_slabCapturedState != NULL && s_slabCapturedState->count == 42);
+        assert(Cel.Session.activeGroupCount(&s) == 9u);
+
+        cel_mutate(s_slabCapturedState) {
+            this->count = 99;
+        }
+        assert(Cel.Session.step(&s, 16.0f) == CEL_OK);
+        assert(s_slabCapturedState->count == 99);
+
+        Cel.Session.drop(&s);
+        assert(s.magic == 0u);
+    }
+    assert(s_slabAutoDetachCount == 2);
 }
 
-static void TestSessionProfiles(void) {
-    /* Verify helper sizing mappings */
-    assert(CelsSlabSizeFromProfile(CELS_PROFILE_DEFAULT) == CELS_SLAB_512K);
-    assert(CelsMaxComposablesFromProfile(CELS_PROFILE_DEFAULT) == 4096);
+static void TestExplicitCelMemBackedSession(void) {
+    cel_auto CelMem backing = CelMemory.createWithMax(CEL_KB(128));
+    assert(backing.magic == CEL_MEM_MAGIC);
 
-    assert(CelsSlabSizeFromProfile(CELS_PROFILE_128) == CELS_SLAB_16K);
-    assert(CelsMaxComposablesFromProfile(CELS_PROFILE_128) == 128);
+    s_slabAutoDetachCount = 0;
+    {
+        cel_auto CelSession s = {0};
+        assert(Cel.Session.create(&s, .profile = CEL_PROFILE_MICRO_16K, .memory = &backing) == CEL_OK);
+        assert(s.ownsMem == false);
+        assert(backing.offset > 0u);
 
-    assert(CelsSlabSizeFromProfile(CELS_PROFILE_256) == CELS_SLAB_32K);
-    assert(CelsMaxComposablesFromProfile(CELS_PROFILE_256) == 256);
+        assert(Cel.Session.attachRoot(&s, CEL_ID("MemBackedRoot"), SlabSmokeRoot, NULL) == CEL_OK);
+        assert(Cel.Session.step(&s, 16.0f) == CEL_OK);
+        assert(Cel.Session.activeGroupCount(&s) == 9u);
+    }
+    /* Session dropped at scope exit, firing LIFO detach without dropping caller's CelMem */
+    assert(s_slabAutoDetachCount == 1);
+    assert(backing.magic == CEL_MEM_MAGIC);
 
-    assert(CelsSlabSizeFromProfile(CELS_PROFILE_512) == CELS_SLAB_64K);
-    assert(CelsMaxComposablesFromProfile(CELS_PROFILE_512) == 512);
-
-    assert(CelsSlabSizeFromProfile(CELS_PROFILE_1K) == CELS_SLAB_128K);
-    assert(CelsMaxComposablesFromProfile(CELS_PROFILE_1K) == 1024);
-
-    assert(CelsSlabSizeFromProfile(CELS_PROFILE_2K) == CELS_SLAB_256K);
-    assert(CelsMaxComposablesFromProfile(CELS_PROFILE_2K) == 2048);
-
-    assert(CelsSlabSizeFromProfile(CELS_PROFILE_4K) == CELS_SLAB_512K);
-    assert(CelsMaxComposablesFromProfile(CELS_PROFILE_4K) == 4096);
-
-    assert(CelsSlabSizeFromProfile(CELS_PROFILE_8K) == CELS_SLAB_1M);
-    assert(CelsMaxComposablesFromProfile(CELS_PROFILE_8K) == 8192);
-
-    /* Test CelsSessionInit with profile in config */
-    CelsSession s;
-    CelsSessionInit(&s, &(CelsSessionConfig){ .profile = CELS_PROFILE_1K });
-    assert(s.slabSize == CELS_SLAB_128K);
-    assert(s.maxGroups == 1024);
-    assert(s.maxSlots == 1024);
-    assert(((uintptr_t)s.slab % CELS_CACHE_LINE_SIZE) == 0);
-    CelsSessionDestroy(&s);
-
-    /* Test CelsSessionInitWithProfile helper */
-    CelsSessionInitWithProfile(&s, CELS_PROFILE_512);
-    assert(s.slabSize == CELS_SLAB_64K);
-    assert(s.maxGroups == 512);
-    assert(s.maxSlots == 512);
-    CelsSessionDestroy(&s);
-
-    /* Test CelSessionCreateWithProfile */
-    CEL_Session *heapSess = CelSessionCreateWithProfile(CEL_ID("ProfileSession"), CELS_PROFILE_256);
-    assert(heapSess != NULL);
-    assert(heapSess->slabSize == CELS_SLAB_32K);
-    assert(heapSess->maxGroups == 256);
-    CelSessionDestroy(heapSess);
+    CelMemory.clear(&backing);
+    assert(backing.offset == 0u);
 }
 
-static void TestSessionCapacityAutoSizing(void) {
-    /* Test CelsSessionCapacityConfig */
-    CelsSessionConfig cfg1 = CelsSessionCapacityConfig(100);
-    assert(cfg1.profile == CELS_PROFILE_128);
-    assert(cfg1.slabSize == CELS_SLAB_16K);
-    assert(cfg1.maxGroups == 128);
+static int HelperCelAutoScope(bool earlyReturn) {
+    cel_auto CelSession uninitializedSess = {0};
+    cel_auto CelSession liveSess          = {0};
+    (void)uninitializedSess;
 
-    CelsSessionConfig cfg2 = CelsSessionCapacityConfig(350);
-    assert(cfg2.profile == CELS_PROFILE_512);
-    assert(cfg2.slabSize == CELS_SLAB_64K);
-    assert(cfg2.maxGroups == 512);
+    assert(Cel.Session.create(&liveSess, .profile = CEL_PROFILE_MICRO_16K) == CEL_OK);
+    assert(Cel.Session.attachRoot(&liveSess, CEL_ID("AutoRoot"), SlabSmokeRoot, NULL) == CEL_OK);
+    assert(Cel.Session.step(&liveSess, 16.0f) == CEL_OK);
 
-    /* Test auto-sizing in CelsSessionInit via maxComposables */
-    CelsSession s;
-    CelsSessionInit(&s, &(CelsSessionConfig){ .maxComposables = 350 });
-    assert(s.slabSize == CELS_SLAB_64K);
-    assert(s.maxGroups == 512);
-    CelsSessionDestroy(&s);
+    if (earlyReturn) {
+        return 10;
+    }
+    return 20;
+}
 
-    CelsSessionInit(&s, &(CelsSessionConfig){ .maxComposables = 1500 });
-    assert(s.slabSize == CELS_SLAB_256K);
-    assert(s.maxGroups == 2048);
-    CelsSessionDestroy(&s);
+static void TestCelAutoSessionCleanup(void) {
+    s_slabAutoDetachCount = 0;
+    assert(HelperCelAutoScope(false) == 20);
+    assert(s_slabAutoDetachCount == 1);
 
-    /* Test CelSessionCreate with profile option */
-    CelSessionOptions opts = { .profile = CELS_PROFILE_512 };
-    CEL_Session *sess = CelSessionCreate(CEL_ID("CapacityOptSess"), &opts);
-    assert(sess != NULL);
-    assert(sess->slabSize == CELS_SLAB_64K);
-    assert(sess->maxGroups == 512);
-    CelSessionDestroy(sess);
+    assert(HelperCelAutoScope(true) == 10);
+    assert(s_slabAutoDetachCount == 2);
+}
+
+static void TestSlabAndCapacityErrorDiagnostics(void) {
+    CEL_ALIGN64 uint8_t smallBuf[CEL_KB(8)];
+    CelSession          s = {0};
+
+    /* 1. NULL outSession pointer */
+    CelError.clear();
+    assert(_CelSessionCreateDefault(NULL) == CEL_ERR_INVALID_ARG);
+    assert(CelError.code() == CEL_ERR_INVALID_ARG);
+
+    /* 2. Misaligned caller slab pointer */
+    CelError.clear();
+    assert(Cel.Session.create(&s, .slab = smallBuf + 8u, .slabBytes = CEL_KB(4)) == CEL_ERR_INVALID_ARG);
+    assert(CelError.code() == CEL_ERR_INVALID_ARG);
+    assert(s.magic == 0u);
+
+    /* 3. Undersized caller slab (< 4 KiB minimum) */
+    CelError.clear();
+    assert(Cel.Session.create(&s, .slab = smallBuf, .slabBytes = 2048u) == CEL_ERR_INVALID_ARG);
+    assert(CelError.code() == CEL_ERR_INVALID_ARG);
+
+    /* 4. Uninitialized explicit CelMem rejected */
+    CelMem badMem = {0};
+    CelError.clear();
+    assert(Cel.Session.create(&s, .memory = &badMem) == CEL_ERR_INVALID_ARG);
+    assert(CelError.code() == CEL_ERR_INVALID_ARG);
+
+    /* 5. Insufficient slab bytes for requested table overrides -> CEL_ERR_OUT_OF_MEMORY */
+    CelError.clear();
+    assert(Cel.Session.create(
+               &s,
+               .slab      = smallBuf,
+               .slabBytes = sizeof(smallBuf),
+               .maxGroups = 1024u) == CEL_ERR_OUT_OF_MEMORY);
+    assert(CelError.code() == CEL_ERR_OUT_OF_MEMORY);
+    assert(s.magic == 0u);
+
+    /* 6. Runtime group capacity overflow reports CEL_ERR_CAPACITY on EVERY overflow (no latch) */
+    assert(Cel.Session.create(
+               &s,
+               .slab      = smallBuf,
+               .slabBytes = sizeof(smallBuf),
+               .maxGroups = 8u) == CEL_OK);
+    assert(s.maxGroups == 8u);
+    assert(Cel.Session.attachRoot(&s, CEL_ID("OverflowRoot"), SlabOverflowRoot, NULL) == CEL_OK);
+
+    CelError.clear();
+    assert(Cel.Session.step(&s, 16.0f) == CEL_OK);
+    assert(CelError.code() == CEL_ERR_CAPACITY);
+    assert(Cel.Session.activeGroupCount(&s) == 8u);
+
+    CelError.clear();
+    Cel.Session.invalidateAll(&s);
+    assert(Cel.Session.step(&s, 16.0f) == CEL_OK);
+    assert(CelError.code() == CEL_ERR_CAPACITY);
+
+    Cel.Session.drop(&s);
 }
 
 static const TestCase s_slabTests[] = {
-    { "TestDefaultSlab", "Default slab initialization and 64-byte alignment", TestDefaultSlab },
-    { "TestL1Profiles", "L1 cache profiles (16 KiB, 48 KiB, 64 KiB)", TestL1Profiles },
-    { "TestZeroAllocUserSlab", "CEL_SLAB zero-heap stack buffer mode", TestZeroAllocUserSlab },
-    { "TestGroupCapacityExceeded", "Capacity boundary verification (16/16 groups filled safely)", TestGroupCapacityExceeded },
-    { "TestSessionProfiles", "Named workload capacity profiles (CELS_PROFILE_128 through 8K)", TestSessionProfiles },
-    { "TestSessionCapacityAutoSizing", "Intent-driven composable count auto-sizing (maxComposables)", TestSessionCapacityAutoSizing }
+    { "TestDefaultSlab", "Stack-safe <= 4 KiB CelSession default creation and 64-byte alignment", TestDefaultSlab },
+    { "TestCanonicalCapacityProfiles", "Canonical MICRO_16K, TUI_256K, APP_1M, and GAME_8M profile tiers", TestCanonicalCapacityProfiles },
+    { "TestZeroHeapStaticByteArraySlab", "Zero-heap caller static byte-array slab mode and reuse", TestZeroHeapStaticByteArraySlab },
+    { "TestExplicitCelMemBackedSession", "Explicit caller-owned CelMem backing without transferring ownership", TestExplicitCelMemBackedSession },
+    { "TestCelAutoSessionCleanup", "Magic-tagged cel_auto CelSession LIFO drop on normal and early return", TestCelAutoSessionCleanup },
+    { "TestSlabAndCapacityErrorDiagnostics", "Actionable CelError diagnostics on misaligned, undersized, OOM, and overflowed slabs", TestSlabAndCapacityErrorDiagnostics }
 };
 
 static const TestSuite s_slabSuite = {
-    .name = "slab",
-    .description = "Slab memory allocation, workload capacity profiles and boundary verification",
-    .tests = s_slabTests,
-    .testCount = sizeof(s_slabTests) / sizeof(s_slabTests[0])
+    .name        = "slab",
+    .description = "Stack-safe CelSession slab partitioning, CelProfile tiers, CelMem backing & OOM diagnostics",
+    .tests       = s_slabTests,
+    .testCount   = sizeof(s_slabTests) / sizeof(s_slabTests[0])
 };
 
 const TestSuite *GetSlabTestSuite(void) {

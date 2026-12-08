@@ -1,226 +1,181 @@
-# Getting Started with CELS
+# 01. Getting Started with CELS 1.0
 
-Welcome to **CELS** (C99 Composition, Evaluation, Lifecycle, and State engine)! CELS is a lightweight, high-performance declarative composition framework for pure C99. Inspired by slot-table architectures (such as Jetpack Compose) and double-buffered reactive systems, CELS brings modern declarative UI and state-driven architecture to C without requiring C++, external runtimes, or heavy dependencies.
+Welcome to **CELS 1.0** (**C**omposition, **E**valuation, **L**ifecycle, and **S**tate) — a zero-dependency declarative reactive composition and language-ergonomics library for strict ISO C99 (`-std=c99 -Wall -Wextra -Wpedantic -Werror`).
 
-In this 5-minute guide, you will set up a minimal CELS project, configure CMake with `cels_add_application`, write a minimal host and application, and see live hot-reloading in action.
-
----
-
-## 1. Mental Model: Host vs. Application
-
-CELS separates your software into two distinct components:
-
-```
-┌────────────────────────────────────────────────────────────┐
-│ HOST EXECUTABLE (cel_host)                                 │
-│ - Entry point (`main`) & platform loop                     │
-│ - Owns `CelsEngine` and ticks sessions                     │
-│ - Checks for rebuilds with `CelsAppRuntimeCheck`           │
-└─────────────────────────────┬──────────────────────────────┘
-                              │ loads & swaps at runtime
-┌─────────────────────────────▼──────────────────────────────┐
-│ APPLICATION MODULE (cel_dll)                               │
-│ - Exports `CEL_App` manifest                               │
-│ - Defines Compositions & Composable UI trees               │
-│ - Mounts lifecycles, states, and tasks                     │
-└────────────────────────────────────────────────────────────┘
-```
-
-During development (`CELS_HOT_RELOAD=ON`), the application compiles into a dynamic library (`.dll` / `.so`). The host automatically detects code updates, reloads the library, and recomposes without resetting runtime state. In release builds (`CELS_HOT_RELOAD=OFF`), everything compiles into a single monolithic binary.
+In this guide, you will configure a standalone C99 CMake project linking `Cel::Cels`, declare a `CelData` state struct, build a reactive `CelComposition` tree, and step it deterministically from a standard C99 `main(void)`.
 
 ---
 
-## 2. Directory Layout
+## 1. Project Layout
 
-A standard CELS application is structured cleanly:
+A CELS 1.0 application compiles directly into a normal C99 executable—no custom dynamic-library splitters, no code generators, and no OS headers leaked into your application headers:
 
 ```text
 my_cels_app/
 ├── CMakeLists.txt
-├── src/
-│   ├── host.c           # Host runner & main loop
-│   ├── app.c            # Application entry & manifest
-│   ├── app_state.h      # Shared state definitions
-│   └── main_view.c      # Root composition & widgets
+└── src/
+    ├── counter_state.h   # Pure CelData state & signal contracts
+    └── main.c            # Root CelComposition, leaf CelComposable & main()
 ```
 
 ---
 
-## 3. Step 1: CMake Configuration
+## 2. Step 1: Configure `CMakeLists.txt`
 
-CELS provides a helper function `cels_add_application` that configures both the host executable and the reloadable application library in one shot.
-
-Create your `CMakeLists.txt`:
+Fetch CELS via CMake `FetchContent` (or locate an installed package with `find_package(Cels CONFIG REQUIRED)`) and link `Cel::Cels`:
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
-project(my_cels_app C)
+project(my_cels_app LANGUAGES C)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 
-# Find or include CELS
-find_package(CELS REQUIRED)
-
-# Declare host executable and dynamic application target
-cels_add_application(
-    HOST cel_host
-    DLL  cel_dll
-    HOST_SOURCES
-        src/host.c
-    APP_SOURCES
-        src/app.c
-        src/main_view.c
-    INCLUDES
-        src
+include(FetchContent)
+FetchContent_Declare(
+    cels
+    GIT_REPOSITORY https://github.com/jackblitz/cels.git
+    GIT_TAG        dev-1.0.0
 )
-```
+FetchContent_MakeAvailable(cels)
 
-> [!NOTE]
-> `cels_add_application` automatically configures output directories, compiler export flags, and sets up shadow-copy hot-reloading targets for your IDE.
-
----
-
-## 4. Step 2: The Application (`src/app.c`)
-
-Your application module declares its root composition cleanly using the declarative `CEL_App` macro:
-
-```c
-#include "cels.h"
-
-/* Forward declaration of your root composition */
-void MainView(void *userData);
-
-/* Declarative root: binds MainView as the application root composition */
-CEL_App(MyApplication, MainView);
-```
-
-> [!TIP]
-> If your application root requires a lifecycle evaluation predicate (to control when it mounts or despawns), pass it as the second argument: `CEL_App(MyApplication, MainView, MainEval)`. For custom application definitions with setup and teardown lifecycle hooks, use `CEL_App_Def(MyApplication, .onStart = ..., .onReload = ..., .onEnd = ...)`. Execution modes (immediate vs retained) are configured cleanly by the host via `CelsEngineSetMode`.
-
-Now create `src/main_view.c` to declare your root composition and a simple composable:
-
-```c
-#include "cels.h"
-#include <stdio.h>
-
-/* A reusable composable node */
-CEL_Composable(GreetingWidget, const char*, name) {
-    int *renderCount = cel_remember(int, 0);
-    (*renderCount)++;
-
-    printf("  Hello, %s! (Rendered %d times)\n", name, *renderCount);
-}
-
-/* The top-level composition root */
-CEL_Composition(MainView) {
-    GreetingWidget("Developer");
-}
+add_executable(my_cels_app src/main.c)
+target_include_directories(my_cels_app PRIVATE src)
+target_compile_options(my_cels_app PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(my_cels_app PRIVATE Cel::Cels)
 ```
 
 ---
 
-## 5. Step 3: The Host Process (`src/host.c`)
+## 3. Step 2: Declare Data & Signal Contracts (`src/counter_state.h`)
 
-The host manages process startup, the frame tick loop, and clean shutdown:
+`CelData` emits a `typedef struct`, authored default values, and a `CelStructSchema` reflection table (`cel_schema(T)`) in a single declaration:
 
 ```c
-#include "cels.h"
-#include "cels/engine.h"
+#ifndef COUNTER_STATE_H
+#define COUNTER_STATE_H
+
+#include <cels/cels.h>
+
+CelData(CounterState,
+    (int32_t, count, 0),
+    (int32_t, limit, 10)
+);
+
+CelData(AddCountSignal,
+    (int32_t, delta, 1)
+);
+
+#endif /* COUNTER_STATE_H */
+```
+
+---
+
+## 4. Step 3: Write the Composition & `main(void)` (`src/main.c`)
+
+Follow **Top-Down Reading Order**: static forward declarations first, the root `CelComposition` and `main` at the top, and leaf `CelComposable` functions below:
+
+```c
+#include <cels/cels.h>
 #include <stdio.h>
+#include "counter_state.h"
 
-#if defined(_WIN32)
-    #include <windows.h>
-    #define SleepMs(ms) Sleep(ms)
-#else
-    #include <unistd.h>
-    #define SleepMs(ms) usleep((ms) * 1000)
-#endif
+/* Section 1 — Forward Declarations */
+CelComposable(InputTrigger, int32_t, pendingDelta);
+CelComposable(CounterReadout, const CounterState *, st);
 
-int main(int argc, char **argv) {
-    (void)argc; (void)argv;
+/* Section 2 — Root Composition & Entry Point */
+CelComposition(CounterApp, const int32_t *, pendingDelta) {
+    /* Automatically seeded from CounterState's CelData defaults (count=0, limit=10) */
+    CounterState *st = cel_state(CounterState);
 
-    /* 1. Initialize engine (loads application manifest) */
-    CelsEngine engine;
-    if (CelsEngineInit(&engine, CELS_APP_TARGET) != CELS_OK) {
-        fprintf(stderr, "[Host] Failed to initialize engine.\n");
+    /* Intra-session signal handler: converges in the exact same step! */
+    cel_connect(AddCountSignal, sig) {
+        cel_mutate(st) {
+            this->count += sig->delta;
+        }
+    }
+
+    InputTrigger(pendingDelta != NULL ? *pendingDelta : 0);
+    CounterReadout(st);
+}
+
+int main(void) {
+    /* ~2 KiB stack-safe session control struct; cel_auto drops cleanly on return */
+    cel_auto CelSession session = {0};
+    int32_t pendingDelta = 5;
+
+    if (Cel.Session.create(&session, .profile = CEL_PROFILE_TUI_256K) != CEL_OK) {
+        CelError.print();
         return 1;
     }
 
-    printf("[Host] Engine running. Press Ctrl+C to stop.\n");
+    Cel.Session.attachRoot(&session, CEL_ID("CounterApp"), CounterApp, &pendingDelta);
 
-    /* 2. Main frame tick loop */
-    while (!engine.shouldQuit) {
-        /* Check if application DLL was recompiled on disk and hot-swap */
-        CelsAppRuntimeCheck(&engine);
+    /* Step 1: InputTrigger emits AddCountSignal(.delta = 5) -> cel_mutate -> CounterReadout prints */
+    Cel.Session.step(&session, 16.0f);
 
-        /* Recompose active sessions */
-        CelsEngineRecompose(&engine);
+    /* Step 2: No state changed -> CounterReadout skips in O(1)! */
+    pendingDelta = 0;
+    Cel.Session.step(&session, 16.0f);
 
-        SleepMs(16); /* ~60 FPS */
+    return 0;
+}
+
+/* Section 3 — Leaf Composables */
+CelComposable(InputTrigger, int32_t, pendingDelta) {
+    if (pendingDelta != 0) {
+        cel_signal(AddCountSignal, .delta = pendingDelta);
+    }
+}
+
+CelComposable(CounterReadout, const CounterState *, st) {
+    /* Subscribes ONLY CounterReadout (not CounterApp) to mutations on st */
+    if (Cel.State.watch(st) == NULL) {
+        return;
     }
 
-    /* 3. Clean teardown */
-    CelsEngineEnd(&engine);
-    CelsEngineDestroy(&engine);
-    return 0;
+    /* Zero-arena formatting backed by CELS's 256 KiB thread-local scratch ring */
+    const CelStr line = CelString.format("Counter: %d / %d", st->count, st->limit);
+    printf("%.*s\n", CEL_STR_FMT(line));
 }
 ```
 
 ---
 
-## 6. Building and Running
+## 5. Build and Run
 
-Configure and build with CMake:
+Configure and build in both `Debug` and `Release`:
 
-```bash
-cmake -B build -S .
-cmake --build build --config Debug
+```sh
+cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/debug
+./build/debug/my_cels_app
 ```
 
-Run your host:
-```bash
-./build/cel_host
-```
+Expected output:
 
-Output:
 ```text
-[App] Application starting, mounting MainView...
-[Host] Engine running. Press Ctrl+C to stop.
-  Hello, Developer! (Rendered 1 times)
+Counter: 5 / 10
 ```
 
-Now edit `GreetingWidget` in `src/main_view.c` to print `"Greetings, Commander!"` and recompile only the `cel_dll` target:
-
-```bash
-cmake --build build --target cel_dll --config Debug
-```
-
-Watch the running host console—without restarting the process:
-```text
-[Host] Detected module change on disk. Reloading cel_dll...
-[Host] Hot-reload complete. Recomposing...
-  Greetings, Commander! (Rendered 2 times)
-```
-
-Notice that `renderCount` kept its state across the reload! CELS slot tables preserve local state seamlessly across DLL reloads.
+Notice what happened across the two `Cel.Session.step(&session, 16.0f)` calls:
+1. During **Step 1**, `InputTrigger(5)` emitted `AddCountSignal`, `CounterApp`'s `cel_connect` block mutated `st->count` to `5`, and CELS converged within the **same step** so `CounterReadout` printed `Counter: 5 / 10`.
+2. During **Step 2**, `pendingDelta` became `0`. `CounterReadout`'s pointer argument `st` and watched `CounterState` were unchanged, so CELS bypassed `CounterReadout` in $O(1)$ without re-printing.
+3. On `return 0;`, `cel_auto` automatically called `Cel.Session.drop(&session)`, releasing the session's `CelMem` arena cleanly.
 
 ---
 
-## 7. Best Practices & Pitfalls
+## 6. Choosing `CelSession` vs. `CelEngine`
 
-### Do This
-- **Keep Host Minimal**: Keep platform glue, OS message pumps, and window management in `host.c`. Place all visual, layout, and UI logic in the application.
-- **Use `cel_remember` for Persisted Data**: Variables declared inside composables should use `cel_remember` to survive recomposition and hot reloads.
-- **Pass Context via Composition References or Ambient Session**: Pass host resources (like GPU contexts or custom memory allocators) through `userData` in `CelsCompositionRef` / `cel_root_with_data` or retrieve ambient session context using `cel_user_data(Type)`.
-
-### Don't Do That
-- **Don't Allocate Heap Memory in Composables without Cleanup**: Never call raw `malloc()` in a composable body without pairing it with an unmount destructor or `cel_lifecycle`.
-- **Don't Block the Host Tick**: Never call `sleep()` or synchronous network calls inside a composable. Use `CEL_Task` with `cel_wait(ms)` instead.
+| Runtime Root | Stack Footprint | When to Use |
+| :--- | :--- | :--- |
+| **`CelSession`** (`Cel.Session.*`) | ~2 KiB | Single-threaded CLI/TUI tools, embedded views, unit tests, or custom host loops driving one tree. |
+| **`CelEngine`** (`Cel.Engine.*`) | ~4 KiB | Multi-session apps supervising a `mainSession` plus background worker sessions and thread-safe `cel_broadcast` queues. |
 
 ---
 
 ## Next Steps
 
-Now that your project compiles and runs:
-- Head over to [02. Compositions and the Tree Hierarchy](02-compositions-and-tree.md) to understand how composables nest, take properties, and handle conditional rendering.
+- Continue to [02. Compositions and the Tree Hierarchy](02-compositions-and-tree.md) to structure multi-file component trees, key conditional branches with `cel_key`, and inject subtree data with `CelProvider`.

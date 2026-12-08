@@ -1,16 +1,28 @@
-/build
+# Build directories
+/build/
+/build-*/
+cmake-build-*/
+compile_commands.json
 
-# IDE
-.idea/*
-!.idea/runConfigurations/
+# IDEs & OS metadata
+.idea/
+.vscode/
+.DS_Store
 
-/cmake-build-debug/
-/cmake-build-release/
+# Compiled objects, libraries & binaries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
 
+# Internal notes & benchmark artifacts
 /.internaldocs/
 /internal/
-
-# Benchmark outputs
 /benchmark/
 /test/benchmark/out/*.html
 /test/benchmark/out/benchmark_v*.json

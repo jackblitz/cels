@@ -1,19 +1,17 @@
-#pragma once
+/** @file common_events.h
+ * @brief Shared keyboard input signal contract for CELS 1.0 standalone TUI examples.
+ */
+#ifndef CELS_EXAMPLES_COMMON_EVENTS_H
+#define CELS_EXAMPLES_COMMON_EVENTS_H
 
-#include <stdint.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
+#include <cels/cels.h>
 
 /**
- * Common keyboard event signal dispatched by the shared host to the active session.
- * Handled inside composables via cel_connect(CelsKeySignal, sig).
+ * Keyboard input signal emitted into the main session by CelTuiRun on key press
+ * or headless `--key <ch>` injection. Handled via `cel_connect(CelKeySignal, sig)`.
  */
-typedef struct CelsKeySignal {
-    int key;
-} CelsKeySignal;
+CelData(CelKeySignal,
+    (int32_t, key, 0)
+);
 
-#ifdef __cplusplus
-}
-#endif
+#endif /* CELS_EXAMPLES_COMMON_EVENTS_H */

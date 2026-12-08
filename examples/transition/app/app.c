@@ -1,70 +1,92 @@
-#include "cels.h"
+/** @file app.c
+ * @brief Standalone `cel_example_transition` demonstrating `Cel.State.watch` and
+ *        deterministic `dtMs`-driven `cel_transition` (`CEL_EASE_OUT_CUBIC` and
+ *        `CEL_EASE_SPRING`) with smooth mid-flight retargeting on `[D]` / `[H]`.
+ */
+#include <cels/cels.h>
 #include "transition_state.h"
-#include "tui_renderer.h"
 #include "common_events.h"
-#include <stdio.h>
+#include "tui_renderer.h"
+#include "tui_runner.h"
 
-/**
- * Composable Health Bar HUD.
- * Demonstrates declarative temporal interpolation using cel_transition rendered in a TUI window.
- */
-CEL_Composable(HealthBarHUD, const PlayerGaugeState*, gauge) {
-    Cel.State.Watch(gauge);
-    if (gauge == NULL) return;
+/* Section 1 — Static Forward Declarations (Top-Down Order) */
+static float    ClampGauge(float value, float maxGauge);
+CEL_INLINE void GaugeMotionHud(const GaugeState *gauge);
 
-    /* cel_transition smoothly interpolates display value toward authoritative target */
-    float visualHealth = cel_transition(gauge->currentHealth, 400, CEL_EASE_OUT_QUAD);
+/* Section 2 — Public Root CelComposition & Entry Point */
+CelComposition(TransitionAppRoot) {
+    GaugeState *gauge = cel_state(GaugeState);
 
-    TuiWindow("CELS Temporal Motion & Interpolation", "Profile: 512");
-    TuiPrint("Target (Authoritative): %5.1f / %5.1f HP", gauge->currentHealth, gauge->maxHealth);
-    TuiPrint("Current (Visual):       %5.1f / %5.1f HP", visualHealth, gauge->maxHealth);
-    TuiPrint("Player Status:          %s", gauge->isAlive ? "ALIVE" : "DEFEATED");
-    TuiDivider();
-    TuiProgressBar("Health", visualHealth, gauge->maxHealth, "EASE_OUT_QUAD (400ms)");
-    TuiFooter("Controls: [D] -25 Damage | [H] +25 Heal | [Q] Quit");
-}
-
-/**
- * Root composition initializing and observing the player health state.
- */
-CEL_Composition(TransitionAppComposition) {
-    PlayerGaugeState *gauge = cel_remember_state(PlayerGaugeState, {
-        .currentHealth = 100.0f,
-        .maxHealth     = 100.0f,
-        .isAlive       = true
-    });
-
-    /* 1. React to common keyboard signals from host */
-    cel_connect(CelsKeySignal, sig) {
+    cel_connect(CelKeySignal, sig) {
         if (sig->key == 'd' || sig->key == 'D') {
-            cel_mutate(gauge) {
-                this->currentHealth -= 25.0f;
-                if (this->currentHealth < 0.0f) this->currentHealth = 0.0f;
-                this->isAlive = (this->currentHealth > 0.0f);
-            }
+            cel_signal(GaugeDeltaSignal, .healthDelta = -25.0f, .shieldDelta = -35.0f);
         } else if (sig->key == 'h' || sig->key == 'H') {
-            cel_mutate(gauge) {
-                this->currentHealth += 25.0f;
-                if (this->currentHealth > this->maxHealth) this->currentHealth = this->maxHealth;
-                this->isAlive = true;
-            }
+            cel_signal(GaugeDeltaSignal, .healthDelta = 25.0f, .shieldDelta = 35.0f);
         }
     }
 
-    /* 2. Targeted Signals: React to external signals sent to this session */
-    cel_connect(HealthActionSignal, sig) {
+    cel_connect(GaugeDeltaSignal, sig) {
         cel_mutate(gauge) {
-            this->currentHealth += sig->delta;
-            if (this->currentHealth < 0.0f) this->currentHealth = 0.0f;
-            if (this->currentHealth > this->maxHealth) this->currentHealth = this->maxHealth;
-            this->isAlive = (this->currentHealth > 0.0f);
+            this->targetHealth   = ClampGauge(this->targetHealth + sig->healthDelta, this->maxGauge);
+            this->targetShield   = ClampGauge(this->targetShield + sig->shieldDelta, this->maxGauge);
+            this->retargetCount += 1u;
+            this->isAlive        = (this->targetHealth > 0.0f);
         }
     }
 
-    HealthBarHUD(gauge);
+    GaugeMotionHud(gauge);
 }
 
-/**
- * Declarative Application Root.
- */
-CEL_App(TransitionApp, TransitionAppComposition);
+int main(int argc, char **argv) {
+    return CelTuiRun(argc, argv, (CelTuiAppConfig){
+        .title   = CelStr("CELS Deterministic Motion & Transitions"),
+        .profile = CEL_PROFILE_TUI_256K,
+        .rootId  = CEL_ID("TransitionAppRoot"),
+        .rootFn  = TransitionAppRoot
+    });
+}
+
+/* Section 3 — Declarative Motion HUD Composable */
+CelComposable(GaugeMotionHud, const GaugeState *, gauge) {
+    if (Cel.State.watch(gauge) == NULL) {
+        return;
+    }
+
+    const float visualHealth = cel_transition(gauge->targetHealth,
+        .durationMs = 320u,
+        .curve      = CEL_EASE_OUT_CUBIC
+    );
+
+    const float visualShield = cel_transition(gauge->targetShield,
+        .durationMs = 360u,
+        .curve      = CEL_EASE_SPRING
+    );
+
+    TuiWindow(CelStr("CELS Temporal Motion & Easing"), CelStr("Profile: TUI 256K"));
+    TuiLine(CelString.format("Health Target / Visual: %5.1f -> %5.1f / %5.1f HP",
+                             (double)gauge->targetHealth,
+                             (double)visualHealth,
+                             (double)gauge->maxGauge));
+    TuiLine(CelString.format("Shield Target / Visual: %5.1f -> %5.1f / %5.1f SP",
+                             (double)gauge->targetShield,
+                             (double)visualShield,
+                             (double)gauge->maxGauge));
+    TuiLine(CelString.format("Player Status:          %s  (Retargets: %u)",
+                             gauge->isAlive ? "ALIVE" : "DEFEATED",
+                             (unsigned)gauge->retargetCount));
+    TuiDivider();
+    TuiProgressBar(CelStr("Health"), visualHealth, gauge->maxGauge, CelStr("OUT_CUBIC 320ms"));
+    TuiProgressBar(CelStr("Shield"), visualShield, gauge->maxGauge, CelStr("SPRING 360ms"));
+    TuiFooter(CelStr("Controls: [D] Damage (-25) | [H] Heal (+25) | [Q] Quit"));
+}
+
+/* Section 4 — Pure Scalar Helper */
+static float ClampGauge(float value, float maxGauge) {
+    if (value < 0.0f) {
+        return 0.0f;
+    }
+    if (value > maxGauge) {
+        return maxGauge;
+    }
+    return value;
+}

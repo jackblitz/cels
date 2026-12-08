@@ -1,485 +1,373 @@
-#include "cli/test_cli.h"
-#include "cels/cels.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 
 #include <assert.h>
 #include <stdbool.h>
-#include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 
-/* ========================================================================= */
-/* Test Event / Signal / Broadcast Payloads                                  */
-/* ========================================================================= */
-
-typedef struct ClickEvent {
-    int button;
-    int mouseX, mouseY;
-} ClickEvent;
-
-typedef struct DamageSignal {
-    int targetId;
-    float amount;
-} DamageSignal;
-
-typedef struct AudioBroadcast {
-    const char *soundName;
-    float volume;
-} AudioBroadcast;
-
-typedef struct HandshakeEvent {
-    int code;
-} HandshakeEvent;
+#include <cels/cels.h>
+#include "cli/test_cli.h"
 
 /* ========================================================================= */
-/* Test 1: Tree-Local Bubbling (cel_event & cel_listen)                     */
+/* 1. Tier-1 Intra-Session Signals (cel_signal <-> cel_connect, 0-Frame)     */
 /* ========================================================================= */
 
-static int s_parentReceivedClicks = 0;
-static int s_lastClickX = 0;
-static int s_parentTriggerOnlyClicks = 0;
+CelData(ResetTriggerSignal);
 
-static bool s_buttonTriggered = false;
+CelData(ClickSignal,
+    (int32_t, button, 0),
+    (int32_t, mouseX, 0),
+    (int32_t, mouseY, 0)
+);
 
-CEL_Composable(ButtonChild) {
-    /* Deep child emits an event up the tree when triggered */
-    if (!s_buttonTriggered) {
-        s_buttonTriggered = true;
-        cel_event(ClickEvent, { .button = 1, .mouseX = 100, .mouseY = 200 });
+CelData(ModalViewState,
+    (int32_t, clickCount, 0),
+    (int32_t, lastX,      0),
+    (int32_t, resets,     0)
+);
+
+static ModalViewState *s_modalState          = NULL;
+static bool            s_emitButtonsOnce     = false;
+static int             s_triggerConnectCount = 0;
+static int             s_breakConnectCount   = 0;
+static int32_t         s_badgeObservedClicks = 0;
+static int32_t         s_badgeObservedResets = 0;
+
+CelComposable(ButtonEmitterChild) {
+    if (!s_emitButtonsOnce) {
+        s_emitButtonsOnce = true;
+        cel_signal(ResetTriggerSignal);
+        cel_signal(ClickSignal, .button = 1, .mouseX = 120, .mouseY = 240);
+        cel_signal(ClickSignal, .button = 2, .mouseX = 300, .mouseY = 400);
     }
 }
 
-CEL_Composable(ModalTriggerChild) {
-    /* 1-argument form: trigger-only, no payload variable needed */
-    cel_listen(ClickEvent) {
-        s_parentTriggerOnlyClicks++;
+CelComposable(BreakSafeSignalObserver) {
+    /* Early break out of 2-loop cel_connect MUST still invoke CelEventPollEnd */
+    cel_connect(ClickSignal, ev) {
+        assert(ev != NULL);
+        s_breakConnectCount += 1;
+        break;
     }
 }
 
-CEL_Composable(ModalParent) {
-    /* Parent listens for ClickEvent */
-    cel_listen(ClickEvent, ev) {
-        s_parentReceivedClicks++;
-        s_lastClickX = ev->mouseX;
+CelComposable(TriggerOnlySignalObserver) {
+    cel_connect(ResetTriggerSignal) {
+        s_triggerConnectCount += 1;
     }
-    ModalTriggerChild();
-    ButtonChild();
 }
 
-CEL_Composition(TreeEventApp, void *userData) {
-    (void)userData;
+CelComposable(ModalStatusBadge, const ModalViewState *, st) {
+    const ModalViewState *w = (const ModalViewState *)Cel.State.watch(st);
+    assert(w == st);
+    s_badgeObservedClicks = w->clickCount;
+    s_badgeObservedResets = w->resets;
+}
+
+CelComposable(ModalParent) {
+    cel_connect(ResetTriggerSignal) {
+        cel_mutate(s_modalState) {
+            this->resets += 1;
+        }
+    }
+    cel_connect(ClickSignal, ev) {
+        const int32_t mx = ev->mouseX;
+        cel_mutate(s_modalState) {
+            this->clickCount += 1;
+            this->lastX       = mx;
+        }
+    }
+
+    TriggerOnlySignalObserver();
+    BreakSafeSignalObserver();
+    ModalStatusBadge(s_modalState);
+    ButtonEmitterChild();
+}
+
+CelComposition(IntraSessionSignalRoot) {
+    s_modalState = cel_state(ModalViewState);
     ModalParent();
 }
 
-static void TestEventTreeLocalBubbling(void)
-{
-    s_parentReceivedClicks = 0;
-    s_lastClickX = 0;
-    s_parentTriggerOnlyClicks = 0;
-    s_buttonTriggered = false;
+static void TestIntraSessionSignalSameStepConvergence(void) {
+    s_modalState          = NULL;
+    s_emitButtonsOnce     = false;
+    s_triggerConnectCount = 0;
+    s_breakConnectCount   = 0;
+    s_badgeObservedClicks = 0;
+    s_badgeObservedResets = 0;
 
-    CelsSession session;
-    CelsSessionInit(&session, NULL);
-    cel_attach(&session, TreeEventApp);
+    cel_auto CelSession session = {0};
+    assert(Cel.Session.create(&session, .profile = CEL_PROFILE_TUI_256K) == CEL_OK);
+    assert(Cel.Session.attachRoot(&session, CEL_ID("SignalRoot"), IntraSessionSignalRoot, NULL) == CEL_OK);
 
-    /* First recompose executes ModalParent and ButtonChild, which emits ClickEvent.
-     * The drain loop immediately invalidates ModalParent and re-evaluates within the same frame! */
-    assert(CelsSessionRecompose(&session) == CELS_OK);
+    /* Single step mounts tree, emits signals, runs cel_connect, mutates state, and converges! */
+    assert(Cel.Session.step(&session, 16.0f) == CEL_OK);
+    assert(session.eventHandlerDepth == 0u);
+    assert(s_triggerConnectCount == 1);
+    assert(s_breakConnectCount == 1);
+    assert(s_modalState != NULL);
+    assert(s_modalState->clickCount == 2);
+    assert(s_modalState->lastX == 300);
+    assert(s_modalState->resets == 1);
+    assert(s_badgeObservedClicks == 2);
+    assert(s_badgeObservedResets == 1);
 
-    assert(s_parentReceivedClicks == 1);
-    assert(s_lastClickX == 100);
-    assert(s_parentTriggerOnlyClicks == 1);
-
-    /* Subsequent quiet recompose skips since no new events */
-    assert(CelsSessionRecompose(&session) == CELS_OK);
-    assert(s_parentReceivedClicks == 1);
-    assert(s_parentTriggerOnlyClicks == 1);
-
-    CelsSessionDestroy(&session);
+    /* Subsequent quiet step consumes zero duplicate events */
+    assert(Cel.Session.step(&session, 16.0f) == CEL_OK);
+    assert(s_triggerConnectCount == 1);
+    assert(s_modalState->clickCount == 2);
 }
 
 /* ========================================================================= */
-/* Test 2: Targeted Session Signals (cel_signal & cel_connect)               */
+/* 2. Tier-2 Cross-Session Broadcasts (cel_broadcast <-> cel_subscribe)      */
 /* ========================================================================= */
 
-static int s_hudReceivedDamage = 0;
-static float s_lastDamageAmount = 0.0f;
-static int s_hudTriggerOnlyCount = 0;
-static int s_hudUnusedVarCount = 0;
+CelData(SyncPingBroadcast);
 
-CEL_Composable(HudWidget) {
-    cel_connect(DamageSignal, sig) {
-        s_hudReceivedDamage++;
-        s_lastDamageAmount = sig->amount;
+CelData(DamageBroadcast,
+    (int32_t, targetId, 0),
+    (float,   amount,   0.0f)
+);
+
+CelData(AudioBroadcast,
+    (CelStr, clip,   { "sfx.wav", 7u }),
+    (float,  volume, 1.0f)
+);
+
+static int   s_mainDamageHits = 0;
+static int   s_hudDamageHits  = 0;
+static float s_hudLastDamage  = 0.0f;
+static int   s_hudAudioHits   = 0;
+static float s_hudLastVolume  = 0.0f;
+static int   s_hudPingHits    = 0;
+
+CelComposition(MainBroadcastListenerRoot) {
+    cel_subscribe(DamageBroadcast, msg) {
+        assert(msg->targetId == 99);
+        s_mainDamageHits += 1;
+        break;
     }
 }
 
-CEL_Composable(HudTriggerWidget) {
-    /* 1-argument form: trigger-only, no payload variable needed */
-    cel_connect(DamageSignal) {
-        s_hudTriggerOnlyCount++;
+CelComposition(HudBroadcastListenerRoot) {
+    cel_subscribe(DamageBroadcast, msg) {
+        s_hudDamageHits += 1;
+        s_hudLastDamage  = msg->amount;
+    }
+    cel_subscribe(AudioBroadcast, audio) {
+        s_hudAudioHits += 1;
+        s_hudLastVolume = audio->volume;
+    }
+    cel_subscribe(SyncPingBroadcast) {
+        s_hudPingHits += 1;
     }
 }
 
-CEL_Composable(HudUnusedVarWidget) {
-    /* 2-argument form with unused variable: no (void)sig needed */
-    cel_connect(DamageSignal, sig) {
-        s_hudUnusedVarCount++;
+static void TestCrossSessionEngineBroadcastAndSubscribe(void) {
+    s_mainDamageHits = 0;
+    s_hudDamageHits  = 0;
+    s_hudLastDamage  = 0.0f;
+    s_hudAudioHits   = 0;
+    s_hudLastVolume  = 0.0f;
+    s_hudPingHits    = 0;
+
+    cel_auto CelEngine engine = {0};
+    assert(Cel.Engine.createDefault(&engine) == CEL_OK);
+
+    CelSession *mainSession = Cel.Engine.mainSession(&engine);
+    assert(mainSession != NULL);
+    assert(Cel.Engine.getSession(&engine, CelStr("main")) == mainSession);
+    assert(Cel.Engine.findSession(&engine, CelStr("root")) == mainSession);
+
+    CelSession *hudSession = NULL;
+    assert(Cel.Engine.createSession(&engine, CelStr("hud"), CEL_PROFILE_TUI_256K, &hudSession) == CEL_OK);
+    assert(hudSession != NULL && hudSession != mainSession);
+    assert(Cel.Engine.getSession(&engine, CelStr("hud")) == hudSession);
+    assert(Cel.Engine.findSession(&engine, CelStr("hud")) == hudSession);
+
+    /* Idempotent lookup via createSession with existing name returns same pointer */
+    CelSession *sameHud = NULL;
+    assert(Cel.Engine.createSession(&engine, CelStr("hud"), CEL_PROFILE_TUI_256K, &sameHud) == CEL_OK);
+    assert(sameHud == hudSession);
+
+    assert(Cel.Session.attachRoot(mainSession, CEL_ID("MainSub"), MainBroadcastListenerRoot, NULL) == CEL_OK);
+    assert(Cel.Session.attachRoot(hudSession, CEL_ID("HudSub"), HudBroadcastListenerRoot, NULL) == CEL_OK);
+
+    /* Mount both sessions so broadcast subscriptions register */
+    assert(Cel.Engine.step(&engine, 16.0f) == CEL_OK);
+    assert(s_mainDamageHits == 0 && s_hudDamageHits == 0 && s_hudAudioHits == 0);
+
+    /* Emit ambient kwargs, ambient 0-arg trigger, and explicit (&engine) broadcasts */
+    cel_broadcast(AudioBroadcast, .clip = CelStr("boom.wav"), .volume = 0.85f);
+    cel_broadcast(SyncPingBroadcast);
+    cel_broadcast((&engine), DamageBroadcast, .targetId = 99, .amount = 88.5f);
+
+    assert(Cel.Engine.needsStep(&engine) == true);
+    assert(Cel.Engine.step(&engine, 16.0f) == CEL_OK);
+
+    assert(s_mainDamageHits == 1);
+    assert(s_hudDamageHits == 1 && s_hudLastDamage == 88.5f);
+    assert(s_hudAudioHits == 1 && s_hudLastVolume == 0.85f);
+    assert(s_hudPingHits == 1);
+
+    /* Subsequent quiet step consumes zero duplicates */
+    assert(Cel.Engine.step(&engine, 16.0f) == CEL_OK);
+    assert(s_mainDamageHits == 1 && s_hudDamageHits == 1 && s_hudPingHits == 1);
+}
+
+/* ========================================================================= */
+/* 3. Multi-Threaded Worker Session + Engine Thread + Foreign Thread Bus     */
+/* ========================================================================= */
+
+#if defined(CELS_ENABLE_THREADS) && CELS_ENABLE_THREADS
+
+CelData(WorkerMetricBroadcast,
+    (int32_t, sourceId, 0),
+    (int32_t, value,    0)
+);
+
+static uint32_t s_workerEmittedCount = 0u;
+static uint32_t s_workerSeenFromMain = 0u;
+static int32_t  s_mainSumSource1     = 0;
+static int32_t  s_mainSumSource2     = 0;
+static int32_t  s_mainSumSource3     = 0;
+static uint32_t s_mainCountSource1   = 0u;
+static uint32_t s_mainCountSource2   = 0u;
+static uint32_t s_mainCountSource3   = 0u;
+
+CelComposition(ThreadedWorkerActorRoot) {
+    /* Worker session runs on its own OS thread: ambient cel_broadcast & cel_subscribe! */
+    cel_subscribe(WorkerMetricBroadcast, msg) {
+        if (msg->sourceId == 99) {
+            __atomic_add_fetch(&s_workerSeenFromMain, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    const uint32_t n = __atomic_load_n(&s_workerEmittedCount, __ATOMIC_RELAXED);
+    if (n < 8u) {
+        __atomic_store_n(&s_workerEmittedCount, n + 1u, __ATOMIC_RELAXED);
+        cel_broadcast(WorkerMetricBroadcast, .sourceId = 1, .value = 10);
+        Cel.Session.invalidateAll(Cel.Session.current());
     }
 }
 
-CEL_Composition(HudSessionApp, void *userData) {
+CelComposition(MainConcurrentCollectorRoot) {
+    cel_subscribe(WorkerMetricBroadcast, msg) {
+        if (msg->sourceId == 1) {
+            s_mainSumSource1   += msg->value;
+            s_mainCountSource1 += 1u;
+        } else if (msg->sourceId == 2) {
+            s_mainSumSource2   += msg->value;
+            s_mainCountSource2 += 1u;
+        } else if (msg->sourceId == 3) {
+            s_mainSumSource3   += msg->value;
+            s_mainCountSource3 += 1u;
+        }
+    }
+}
+
+static void EngineBoundPublisherThread(void *userData) {
     (void)userData;
-    HudWidget();
-    HudTriggerWidget();
-    HudUnusedVarWidget();
-}
-
-static void TestSignalTargetedSession(void)
-{
-    s_hudReceivedDamage = 0;
-    s_lastDamageAmount = 0.0f;
-    s_hudTriggerOnlyCount = 0;
-    s_hudUnusedVarCount = 0;
-
-    CelsSession hudSession;
-    CelsSessionInit(&hudSession, NULL);
-    cel_attach(&hudSession, HudSessionApp);
-
-    /* Mount HUD */
-    assert(CelsSessionRecompose(&hudSession) == CELS_OK);
-    assert(s_hudReceivedDamage == 0);
-    assert(s_hudTriggerOnlyCount == 0);
-    assert(s_hudUnusedVarCount == 0);
-
-    /* External Game Session or caller sends a targeted signal to hudSession */
-    cel_signal(&hudSession, DamageSignal, { .targetId = 7, .amount = 45.5f });
-
-    /* Next recompose of HUD processes the targeted signal */
-    assert(CelsSessionRecompose(&hudSession) == CELS_OK);
-    assert(s_hudReceivedDamage == 1);
-    assert(s_lastDamageAmount == 45.5f);
-    assert(s_hudTriggerOnlyCount == 1);
-    assert(s_hudUnusedVarCount == 1);
-
-    /* Subsequent recompose skips */
-    assert(CelsSessionRecompose(&hudSession) == CELS_OK);
-    assert(s_hudReceivedDamage == 1);
-    assert(s_hudTriggerOnlyCount == 1);
-    assert(s_hudUnusedVarCount == 1);
-
-    CelsSessionDestroy(&hudSession);
-}
-
-static void TestEngineNamedSessionLifecycleAndSignal(void)
-{
-    s_hudReceivedDamage = 0;
-    s_lastDamageAmount = 0.0f;
-    s_hudTriggerOnlyCount = 0;
-    s_hudUnusedVarCount = 0;
-
-    CelsEngine engine;
-    CelsEngineInit(&engine, NULL);
-
-    /* 1. Main / root session retrieval */
-    CelsSession *mainSession = cel_get_session(&engine, "main");
-    assert(mainSession == &engine.session);
-    assert(cel_get_session(&engine, "root") == &engine.session);
-    assert(cel_get_session(&engine, NULL) == &engine.session);
-
-    /* 2. Secondary session creation and retrieval */
-    CelsSession *hudSession = cel_create_session(&engine, "hud", CELS_PROFILE_256);
-    assert(hudSession != NULL);
-    assert(hudSession != &engine.session);
-    assert(cel_get_session(&engine, "hud") == hudSession);
-
-    /* 3. Re-requesting existing named session returns same pointer */
-    assert(cel_create_session(&engine, "hud", CELS_PROFILE_256) == hudSession);
-
-    /* 4. Attach composition to named secondary session */
-    cel_attach(hudSession, HudSessionApp);
-    assert(CelsEngineRecompose(&engine) == CELS_OK);
-    assert(s_hudReceivedDamage == 0);
-
-    /* 5. Dispatch targeted signal via named session retrieval */
-    cel_signal(cel_get_session(&engine, "hud"), DamageSignal, { .targetId = 99, .amount = 88.5f });
-
-    /* 6. Engine-wide recompose executes secondary sessions and delivers signal */
-    assert(CelsEngineRecompose(&engine) == CELS_OK);
-    assert(s_hudReceivedDamage == 1);
-    assert(s_lastDamageAmount == 88.5f);
-    assert(s_hudTriggerOnlyCount == 1);
-    assert(s_hudUnusedVarCount == 1);
-
-    CelsEngineDestroy(&engine);
-}
-
-/* ========================================================================= */
-/* Test 3: Engine-Wide Broadcast (cel_broadcast & cel_bind)                  */
-/* ========================================================================= */
-
-static int s_audioReceivedBinds = 0;
-static float s_lastVolume = 0.0f;
-static int s_audioTriggerOnlyBinds = 0;
-
-CEL_Composable(AudioListenerWidget) {
-    cel_bind(AudioBroadcast, bcast) {
-        s_audioReceivedBinds++;
-        s_lastVolume = bcast->volume;
+    /* Engine-spawned thread has s_tlsCurrentEngine auto-bound -> ambient cel_broadcast works! */
+    for (int32_t i = 1; i <= 16; ++i) {
+        cel_broadcast(WorkerMetricBroadcast, .sourceId = 2, .value = i);
     }
 }
 
-CEL_Composable(AudioTriggerWidget) {
-    /* 1-argument form: trigger-only, no payload variable needed */
-    cel_bind(AudioBroadcast) {
-        s_audioTriggerOnlyBinds++;
+static void ForeignOsPublisherThread(void *userData) {
+    CelEngine *eng = (CelEngine *)userData;
+    /* Raw Cel.Thread.spawn foreign thread has no ambient TLS engine -> explicit (&engine)! */
+    for (int32_t i = 1; i <= 16; ++i) {
+        cel_broadcast((eng), WorkerMetricBroadcast, .sourceId = 3, .value = i * 2);
     }
 }
 
-CEL_Composition(AudioSessionApp, void *userData) {
-    (void)userData;
-    AudioListenerWidget();
-    AudioTriggerWidget();
-}
+static void TestMultiThreadedEngineWorkerAndForeignBroadcasts(void) {
+    __atomic_store_n(&s_workerEmittedCount, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_workerSeenFromMain, 0u, __ATOMIC_RELAXED);
+    s_mainSumSource1   = 0;
+    s_mainSumSource2   = 0;
+    s_mainSumSource3   = 0;
+    s_mainCountSource1 = 0u;
+    s_mainCountSource2 = 0u;
+    s_mainCountSource3 = 0u;
 
-static void TestBroadcastEngineWide(void)
-{
-    s_audioReceivedBinds = 0;
-    s_lastVolume = 0.0f;
-    s_audioTriggerOnlyBinds = 0;
+    cel_auto CelEngine engine = {0};
+    assert(Cel.Engine.create(
+               &engine,
+               .profile           = CEL_PROFILE_TUI_256K,
+               .broadcastCapacity = 256u,
+               .maxEvents         = 128u) == CEL_OK);
 
-    CelsEngine engine;
-    CelsEngineInit(&engine, NULL);
-    cel_attach(&engine.session, AudioSessionApp);
+    CelSession *mainSession = Cel.Engine.mainSession(&engine);
+    assert(Cel.Session.attachRoot(
+               mainSession, CEL_ID("MainCollector"), MainConcurrentCollectorRoot, NULL) == CEL_OK);
+    assert(Cel.Engine.step(&engine, 4.0f) == CEL_OK);
 
-    /* Initial mount */
-    assert(CelsEngineRecompose(&engine) == CELS_OK);
-    assert(s_audioReceivedBinds == 0);
-    assert(s_audioTriggerOnlyBinds == 0);
+    /* 1. Spawn actor worker session on background OS thread (APP_1M holds 64 events/frame) */
+    assert(Cel.Engine.spawnWorkerSession(
+               &engine, CelStr("worker"), CEL_PROFILE_APP_1M,
+               ThreadedWorkerActorRoot, NULL, 2u) == CEL_OK);
 
-    /* Broadcast from external thread or system */
-    cel_broadcast(AudioBroadcast, { .soundName = "explosion.wav", .volume = 0.95f });
+    /* 2. Spawn engine-bound helper thread + raw foreign OS thread concurrently */
+    CelThread engThread     = { {0} };
+    CelThread foreignThread = { {0} };
+    assert(Cel.Engine.spawnThread(&engine, &engThread, EngineBoundPublisherThread, NULL) == CEL_OK);
+    assert(Cel.Thread.spawn(&foreignThread, ForeignOsPublisherThread, &engine) == CEL_OK);
 
-    /* Engine recompose drains broadcast and executes cel_bind */
-    assert(CelsEngineRecompose(&engine) == CELS_OK);
-    assert(s_audioReceivedBinds == 1);
-    assert(s_lastVolume == 0.95f);
-    assert(s_audioTriggerOnlyBinds == 1);
+    /* Also broadcast a message from main thread to verify worker session receives it */
+    cel_broadcast((&engine), WorkerMetricBroadcast, .sourceId = 99, .value = 777);
 
-    /* Subsequent recompose skips */
-    assert(CelsEngineRecompose(&engine) == CELS_OK);
-    assert(s_audioReceivedBinds == 1);
-    assert(s_audioTriggerOnlyBinds == 1);
+    Cel.Engine.joinThread(&engThread);
+    Cel.Thread.join(&foreignThread);
 
-    CelsEngineDestroy(&engine);
-}
-
-/* ========================================================================= */
-/* Test 4: Task Awaiting Events (cel_wait_for)                               */
-/* ========================================================================= */
-
-static int s_taskReceivedCode = 0;
-static bool s_taskDone = false;
-
-CEL_Task(AwaitEventTask) {
-    cancel {}
-    run {
-        HandshakeEvent ev;
-        cel_wait_for(HandshakeEvent, &ev);
-        s_taskReceivedCode = ev.code;
-        s_taskDone = true;
+    /* Step mainSession until all 8 worker + 16 engine-thread + 16 foreign-thread messages arrive */
+    for (uint32_t attempt = 0u; attempt < 250u; ++attempt) {
+        assert(Cel.Engine.step(&engine, 4.0f) == CEL_OK);
+        if (s_mainCountSource1 == 8u &&
+            s_mainCountSource2 == 16u &&
+            s_mainCountSource3 == 16u &&
+            __atomic_load_n(&s_workerSeenFromMain, __ATOMIC_RELAXED) >= 1u) {
+            break;
+        }
+        Cel.Thread.sleepMs(2u);
     }
+
+    assert(s_mainCountSource1 == 8u && s_mainSumSource1 == 80);
+    assert(s_mainCountSource2 == 16u && s_mainSumSource2 == 136);  /* sum(1..16) = 136 */
+    assert(s_mainCountSource3 == 16u && s_mainSumSource3 == 272);  /* 2 * 136 = 272    */
+    assert(__atomic_load_n(&s_workerSeenFromMain, __ATOMIC_RELAXED) >= 1u);
+
+    Cel.Engine.requestQuit(&engine);
+    Cel.Engine.drop(&engine);
 }
 
-CEL_Composition(TaskEventApp, void *userData) {
-    (void)userData;
-    cel_task(AwaitEventTask);
-}
-
-static void TestTaskWaitForEvent(void)
-{
-    s_taskReceivedCode = 0;
-    s_taskDone = false;
-
-    CelsSession session;
-    CelsSessionInit(&session, NULL);
-    cel_attach(&session, TaskEventApp);
-
-    /* Frame 1: Task starts, suspends at cel_wait_for */
-    assert(CelsSessionRecompose(&session) == CELS_OK);
-    assert(!s_taskDone);
-    assert(s_taskReceivedCode == 0);
-
-    /* Emit event */
-    cel_event(HandshakeEvent, { .code = 777 });
-
-    /* Frame 2: Task receives event, completes */
-    assert(CelsSessionRecompose(&session) == CELS_OK);
-    assert(s_taskDone);
-    assert(s_taskReceivedCode == 777);
-
-    CelsSessionDestroy(&session);
-}
-
-/* ========================================================================= */
-/* Test 5: Task Awaiting Signal (cel_wait_signal)                            */
-/* ========================================================================= */
-
-static float s_taskSignalAmount = 0.0f;
-static bool s_taskSignalDone = false;
-
-CEL_Task(AwaitSignalTask) {
-    cancel {}
-    run {
-        DamageSignal sig;
-        cel_wait_signal(DamageSignal, &sig);
-        s_taskSignalAmount = sig.amount;
-        s_taskSignalDone = true;
-    }
-}
-
-CEL_Composition(TaskSignalApp, void *userData) {
-    (void)userData;
-    cel_task(AwaitSignalTask);
-}
-
-static void TestTaskWaitForSignal(void)
-{
-    s_taskSignalAmount = 0.0f;
-    s_taskSignalDone = false;
-
-    CelsSession session;
-    CelsSessionInit(&session, NULL);
-    cel_attach(&session, TaskSignalApp);
-
-    /* Frame 1: Task starts and suspends */
-    assert(CelsSessionRecompose(&session) == CELS_OK);
-    assert(!s_taskSignalDone);
-
-    /* Send signal to session */
-    cel_signal(&session, DamageSignal, { .targetId = 1, .amount = 99.0f });
-
-    /* Frame 2: Task wakes up */
-    assert(CelsSessionRecompose(&session) == CELS_OK);
-    assert(s_taskSignalDone);
-    assert(s_taskSignalAmount == 99.0f);
-
-    CelsSessionDestroy(&session);
-}
-
-/* ========================================================================= */
-/* Test 6: Task Awaiting Broadcast (cel_wait_broadcast)                      */
-/* ========================================================================= */
-
-static float s_taskBcastVolume = 0.0f;
-static bool s_taskBcastDone = false;
-
-CEL_Task(AwaitBroadcastTask) {
-    cancel {}
-    run {
-        AudioBroadcast bcast;
-        cel_wait_broadcast(AudioBroadcast, &bcast);
-        s_taskBcastVolume = bcast.volume;
-        s_taskBcastDone = true;
-    }
-}
-
-CEL_Composition(TaskBroadcastApp, void *userData) {
-    (void)userData;
-    cel_task(AwaitBroadcastTask);
-}
-
-static void TestTaskWaitForBroadcast(void)
-{
-    s_taskBcastVolume = 0.0f;
-    s_taskBcastDone = false;
-
-    CelsEngine engine;
-    CelsEngineInit(&engine, NULL);
-    cel_attach(&engine.session, TaskBroadcastApp);
-
-    /* Frame 1: Task starts and suspends */
-    assert(CelsEngineRecompose(&engine) == CELS_OK);
-    assert(!s_taskBcastDone);
-
-    /* Send broadcast */
-    cel_broadcast(AudioBroadcast, { .soundName = "horn.wav", .volume = 0.77f });
-
-    /* Frame 2: Engine drains broadcast and resumes task */
-    assert(CelsEngineRecompose(&engine) == CELS_OK);
-    assert(s_taskBcastDone);
-    assert(s_taskBcastVolume == 0.77f);
-
-    CelsEngineDestroy(&engine);
-}
-
-/* ========================================================================= */
-/* Test 7: Task Timeout (cel_wait_for_timeout)                               */
-/* ========================================================================= */
-
-static bool s_timeoutReceived = true;
-static bool s_timeoutFinished = false;
-
-CEL_Task(TimeoutTask) {
-    cancel {}
-    run {
-        HandshakeEvent ev;
-        /* Wait up to 30ms for event that never arrives */
-        s_timeoutReceived = cel_wait_for_timeout(HandshakeEvent, &ev, 30);
-        s_timeoutFinished = true;
-    }
-}
-
-CEL_Composition(TaskTimeoutApp, void *userData) {
-    (void)userData;
-    cel_task(TimeoutTask);
-}
-
-static void TestTaskWaitForTimeout(void)
-{
-    s_timeoutReceived = true;
-    s_timeoutFinished = false;
-
-    CelsSession session;
-    CelsSessionInit(&session, NULL);
-    cel_attach(&session, TaskTimeoutApp);
-
-    /* Frame 1: Starts waiting */
-    assert(CelsSessionRecompose(&session) == CELS_OK);
-    assert(!s_timeoutFinished);
-
-    /* Sleep 40ms to exceed 30ms timeout */
-    CelsSleepMs(40);
-
-    /* Frame 2: Resumes on timeout */
-    assert(CelsSessionRecompose(&session) == CELS_OK);
-    assert(s_timeoutFinished);
-    assert(!s_timeoutReceived); /* Timeout occurred without receiving event */
-
-    CelsSessionDestroy(&session);
-}
-
-/* ========================================================================= */
-/* Test Suite Registration                                                   */
-/* ========================================================================= */
+#endif /* CELS_ENABLE_THREADS */
 
 static const TestCase s_eventTests[] = {
-    { "TestEventTreeLocalBubbling", "Local tree event bubbling via cel_event & cel_listen", TestEventTreeLocalBubbling },
-    { "TestSignalTargetedSession",  "Targeted session delivery via cel_signal & cel_connect", TestSignalTargetedSession },
-    { "TestEngineNamedSessionLifecycleAndSignal", "Named session creation, retrieval, and targeted signals", TestEngineNamedSessionLifecycleAndSignal },
-    { "TestBroadcastEngineWide",   "Global engine bus broadcast via cel_broadcast & cel_bind", TestBroadcastEngineWide },
-    { "TestTaskWaitForEvent",      "Task fiber awaiting event via cel_wait_for", TestTaskWaitForEvent },
-    { "TestTaskWaitForSignal",     "Task fiber awaiting signal via cel_wait_signal", TestTaskWaitForSignal },
-    { "TestTaskWaitForBroadcast",  "Task fiber awaiting broadcast via cel_wait_broadcast", TestTaskWaitForBroadcast },
-    { "TestTaskWaitForTimeout",    "Task fiber awaiting with timeout via cel_wait_for_timeout", TestTaskWaitForTimeout }
+    { "TestIntraSessionSignalSameStepConvergence",
+      "Tier-1 0-arg & kwargs cel_signal <-> 1/2-arg break-safe cel_connect 0-frame convergence",
+      TestIntraSessionSignalSameStepConvergence },
+    { "TestCrossSessionEngineBroadcastAndSubscribe",
+      "Tier-2 ambient & (&engine) cel_broadcast <-> cel_subscribe across multiple sessions",
+      TestCrossSessionEngineBroadcastAndSubscribe }
+#if defined(CELS_ENABLE_THREADS) && CELS_ENABLE_THREADS
+    ,
+    { "TestMultiThreadedEngineWorkerAndForeignBroadcasts",
+      "Concurrent broadcasts from worker session, engine thread, and foreign Cel.Thread into mainSession",
+      TestMultiThreadedEngineWorkerAndForeignBroadcasts }
+#endif
 };
 
 static const TestSuite s_eventSuite = {
-    .name = "event",
-    .description = "Discrete events, targeted signals, engine broadcasts, and task fiber awaiting",
-    .tests = s_eventTests,
-    .testCount = sizeof(s_eventTests) / sizeof(s_eventTests[0])
+    .name        = "event",
+    .description = "2-tier lock-free intra-session signals and thread-safe cross-session broadcasts",
+    .tests       = s_eventTests,
+    .testCount   = sizeof(s_eventTests) / sizeof(s_eventTests[0])
 };
 
-const TestSuite *GetEventTestSuite(void)
-{
+const TestSuite *GetEventTestSuite(void) {
     return &s_eventSuite;
 }

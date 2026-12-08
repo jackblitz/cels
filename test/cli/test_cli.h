@@ -1,12 +1,9 @@
-#pragma once
-
 /**
  * @file test_cli.h
- * @brief Lightweight CLI test harness and runner for CELS test suites.
- *
- * Provides structured test registration, single-test or all-test execution,
- * listing of tests, and unified multi-suite test running.
+ * @brief Lightweight ISO C99 CLI test harness and multi-suite runner for CELS 1.0.
  */
+#ifndef CELS_TEST_CLI_H
+#define CELS_TEST_CLI_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -14,79 +11,86 @@
 #include <stdlib.h>
 #include <string.h>
 
-/**
- * Function pointer for a single test case.
- */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Function pointer for a single test case. */
 typedef void (*TestFn)(void);
 
-/**
- * A named test case within a test suite.
- */
+/** A named test case within a test suite. */
 typedef struct TestCase {
     const char *name;
     const char *description;
-    TestFn fn;
+    TestFn      fn;
 } TestCase;
 
-/**
- * A test suite grouping multiple test cases under a feature name.
- */
+/** A test suite grouping multiple test cases under a feature name. */
 typedef struct TestSuite {
-    const char *name;
-    const char *description;
+    const char     *name;
+    const char     *description;
     const TestCase *tests;
-    size_t testCount;
+    size_t          testCount;
 } TestSuite;
 
-/* Suite provider declarations across the CELS codebase */
+/* Suite provider declarations across the CELS 1.0 test suites */
 const TestSuite *GetCliTestSuite(void);
-const TestSuite *GetSlotTableTestSuite(void);
+const TestSuite *GetBaseTestSuite(void);
+const TestSuite *GetMemoryTestSuite(void);
+const TestSuite *GetTextTestSuite(void);
+const TestSuite *GetDataTestSuite(void);
+const TestSuite *GetContainerTestSuite(void);
 const TestSuite *GetSlabTestSuite(void);
+const TestSuite *GetTreeTestSuite(void);
 const TestSuite *GetLifecycleTestSuite(void);
 const TestSuite *GetStateLifetimeTestSuite(void);
-const TestSuite *GetTreeTestSuite(void);
-const TestSuite *GetBenchmarkTestSuite(void);
-const TestSuite *GetHotReloadTestSuite(void);
-const TestSuite *GetTaskTestSuite(void);
+const TestSuite *GetStateHoistingTestSuite(void);
+const TestSuite *GetStateMigrationTestSuite(void);
+const TestSuite *GetEventTestSuite(void);
 const TestSuite *GetTransactionTestSuite(void);
 const TestSuite *GetTransitionTestSuite(void);
-const TestSuite *GetEventTestSuite(void);
+const TestSuite *GetTaskTestSuite(void);
+const TestSuite *GetBenchmarkTestSuite(void);
 
-/**
- * Case-insensitive string comparison helper.
- */
+/** Case-insensitive ASCII string comparison helper. */
 static inline bool TestCliStringEqualsIgnoreCase(const char *a, const char *b) {
-    if (a == NULL || b == NULL) return false;
-    while (*a && *b) {
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    while (*a != '\0' && *b != '\0') {
         char ca = *a;
         char cb = *b;
-        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + ('a' - 'A'));
-        if (ca != cb) return false;
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = (char)(ca + ('a' - 'A'));
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = (char)(cb + ('a' - 'A'));
+        }
+        if (ca != cb) {
+            return false;
+        }
         a++;
         b++;
     }
     return (*a == '\0' && *b == '\0');
 }
 
-/**
- * Executes a single test case.
- */
+/** Executes a single test case. */
 static inline bool TestCliRunCase(const char *suiteName, const TestCase *tc) {
-    printf("  [RUN ] %s::%s\n", suiteName ? suiteName : "test", tc->name);
+    printf("  [RUN ] %s::%s\n", (suiteName != NULL) ? suiteName : "test", tc->name);
     fflush(stdout);
     tc->fn();
-    printf("  [PASS] %s::%s\n", suiteName ? suiteName : "test", tc->name);
+    printf("  [PASS] %s::%s\n", (suiteName != NULL) ? suiteName : "test", tc->name);
     fflush(stdout);
     return true;
 }
 
-/**
- * Finds a test case by name in a given suite (case-insensitive).
- */
+/** Finds a test case by name in a given suite (case-insensitive). */
 static inline const TestCase *TestCliFindCase(const TestSuite *suite, const char *name) {
-    if (suite == NULL || name == NULL) return NULL;
-    for (size_t i = 0; i < suite->testCount; ++i) {
+    if (suite == NULL || name == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0u; i < suite->testCount; ++i) {
         if (TestCliStringEqualsIgnoreCase(suite->tests[i].name, name)) {
             return &suite->tests[i];
         }
@@ -94,13 +98,11 @@ static inline const TestCase *TestCliFindCase(const TestSuite *suite, const char
     return NULL;
 }
 
-/**
- * Prints available tests in a single suite.
- */
+/** Prints available tests in a single suite. */
 static inline void TestCliListSuite(const TestSuite *suite) {
     printf("Available tests in suite '%s':\n", suite->name);
-    for (size_t i = 0; i < suite->testCount; ++i) {
-        if (suite->tests[i].description && suite->tests[i].description[0]) {
+    for (size_t i = 0u; i < suite->testCount; ++i) {
+        if (suite->tests[i].description != NULL && suite->tests[i].description[0] != '\0') {
             printf("  - %-34s (%s)\n", suite->tests[i].name, suite->tests[i].description);
         } else {
             printf("  - %s\n", suite->tests[i].name);
@@ -108,15 +110,13 @@ static inline void TestCliListSuite(const TestSuite *suite) {
     }
 }
 
-/**
- * Runs all tests in a suite or a specific test case based on CLI arguments.
- */
+/** Runs all tests in a suite or a specific test case based on CLI arguments. */
 static inline int TestCliRunSuite(const TestSuite *suite, int argc, char **argv) {
     if (argc < 2 || TestCliStringEqualsIgnoreCase(argv[1], "all")) {
         printf("====================================================\n");
         printf(" Running %s Test Suite (%zu tests)\n", suite->name, suite->testCount);
         printf("====================================================\n");
-        for (size_t i = 0; i < suite->testCount; ++i) {
+        for (size_t i = 0u; i < suite->testCount; ++i) {
             TestCliRunCase(suite->name, &suite->tests[i]);
         }
         printf("====================================================\n");
@@ -142,58 +142,63 @@ static inline int TestCliRunSuite(const TestSuite *suite, int argc, char **argv)
         printf("  -h, --help    Show this help message\n");
         printf("  all           Run all tests (default when no argument given)\n\n");
         printf("Available tests in '%s':\n", suite->name);
-        for (size_t i = 0; i < suite->testCount; ++i) {
+        for (size_t i = 0u; i < suite->testCount; ++i) {
             printf("  %s\n", suite->tests[i].name);
         }
         return 0;
     }
 
-    const char *testName = argv[1];
-    const TestCase *tc = TestCliFindCase(suite, testName);
-    if (tc != NULL) {
-        printf("Running single test: %s::%s\n", suite->name, tc->name);
-        TestCliRunCase(suite->name, tc);
-        printf("PASSED: %s::%s\n", suite->name, tc->name);
-        return 0;
+    {
+        const char     *testName = argv[1];
+        const TestCase *tc       = TestCliFindCase(suite, testName);
+        if (tc != NULL) {
+            printf("Running single test: %s::%s\n", suite->name, tc->name);
+            TestCliRunCase(suite->name, tc);
+            printf("PASSED: %s::%s\n", suite->name, tc->name);
+            return 0;
+        }
+        fprintf(stderr, "Error: Unknown test '%s' in suite '%s'.\n\n", testName, suite->name);
+        TestCliListSuite(suite);
+        return 1;
     }
-
-    fprintf(stderr, "Error: Unknown test '%s' in suite '%s'.\n\n", testName, suite->name);
-    TestCliListSuite(suite);
-    return 1;
 }
 
-/**
- * Finds a suite by name among an array of suites (case-insensitive).
- */
-static inline const TestSuite *TestCliFindSuite(const TestSuite *const *suites,
-                                                size_t suiteCount,
-                                                const char *name) {
-    if (suites == NULL || name == NULL) return NULL;
-    for (size_t i = 0; i < suiteCount; ++i) {
-        if (suites[i] && TestCliStringEqualsIgnoreCase(suites[i]->name, name)) {
+/** Finds a suite by name among an array of suites (case-insensitive). */
+static inline const TestSuite *TestCliFindSuite(
+    const TestSuite *const *suites,
+    size_t                  suiteCount,
+    const char             *name)
+{
+    if (suites == NULL || name == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0u; i < suiteCount; ++i) {
+        if (suites[i] != NULL && TestCliStringEqualsIgnoreCase(suites[i]->name, name)) {
             return suites[i];
         }
     }
     return NULL;
 }
 
-/**
- * Runs a multi-suite CLI runner (like test_cli).
- */
-static inline int TestCliRunAll(const TestSuite *const *suites,
-                                size_t suiteCount,
-                                int argc,
-                                char **argv) {
+/** Runs a multi-suite CLI runner (test_cli). */
+static inline int TestCliRunAll(
+    const TestSuite *const *suites,
+    size_t                  suiteCount,
+    int                     argc,
+    char                  **argv)
+{
     if (argc < 2 || TestCliStringEqualsIgnoreCase(argv[1], "all")) {
-        size_t totalTests = 0;
+        size_t totalTests = 0u;
         printf("====================================================\n");
-        printf(" Running CELS Test Suite (%zu features)\n", suiteCount);
+        printf(" Running CELS 1.0 Test Suite (%zu features)\n", suiteCount);
         printf("====================================================\n");
-        for (size_t s = 0; s < suiteCount; ++s) {
+        for (size_t s = 0u; s < suiteCount; ++s) {
             const TestSuite *suite = suites[s];
-            if (!suite) continue;
+            if (suite == NULL) {
+                continue;
+            }
             printf("\n--- Feature: %s (%zu tests) ---\n", suite->name, suite->testCount);
-            for (size_t i = 0; i < suite->testCount; ++i) {
+            for (size_t i = 0u; i < suite->testCount; ++i) {
                 TestCliRunCase(suite->name, &suite->tests[i]);
                 totalTests++;
             }
@@ -207,17 +212,19 @@ static inline int TestCliRunAll(const TestSuite *const *suites,
     if (TestCliStringEqualsIgnoreCase(argv[1], "--list") ||
         TestCliStringEqualsIgnoreCase(argv[1], "-l") ||
         TestCliStringEqualsIgnoreCase(argv[1], "list")) {
-        printf("Available CELS Test Features and Test Cases:\n");
-        for (size_t s = 0; s < suiteCount; ++s) {
+        printf("Available CELS 1.0 Test Features and Test Cases:\n");
+        for (size_t s = 0u; s < suiteCount; ++s) {
             const TestSuite *suite = suites[s];
-            if (!suite) continue;
+            if (suite == NULL) {
+                continue;
+            }
             printf("\nFeature: %s (%zu tests)%s%s\n",
                    suite->name,
                    suite->testCount,
-                   (suite->description && suite->description[0]) ? " - " : "",
-                   (suite->description && suite->description[0]) ? suite->description : "");
-            for (size_t i = 0; i < suite->testCount; ++i) {
-                if (suite->tests[i].description && suite->tests[i].description[0]) {
+                   (suite->description != NULL && suite->description[0] != '\0') ? " - " : "",
+                   (suite->description != NULL && suite->description[0] != '\0') ? suite->description : "");
+            for (size_t i = 0u; i < suite->testCount; ++i) {
+                if (suite->tests[i].description != NULL && suite->tests[i].description[0] != '\0') {
                     printf("  - %-34s (%s)\n", suite->tests[i].name, suite->tests[i].description);
                 } else {
                     printf("  - %s\n", suite->tests[i].name);
@@ -232,30 +239,23 @@ static inline int TestCliRunAll(const TestSuite *const *suites,
         TestCliStringEqualsIgnoreCase(argv[1], "help")) {
         printf("Usage: %s [OPTIONS] [FEATURE] [TEST_NAME]\n\n", argv[0]);
         printf("Arguments:\n");
-        printf("  FEATURE      Name of the feature to run (e.g. 'slab', 'slot_table', 'tree')\n");
+        printf("  FEATURE      Name of the feature to run (e.g. 'slab', 'tree', 'state_migration')\n");
         printf("  TEST_NAME    Name of a specific test case to run (e.g. 'TestDefaultSlab')\n\n");
         printf("Options:\n");
         printf("  -l, --list   List all available features and tests\n");
         printf("  -h, --help   Show this help message\n");
-        printf("  all          Run all tests across all features (default)\n\n");
-        printf("Examples:\n");
-        printf("  %s                               Run all tests\n", argv[0]);
-        printf("  %s slab                          Run all tests in feature 'slab'\n", argv[0]);
-        printf("  %s slab TestDefaultSlab          Run specific test in 'slab'\n", argv[0]);
-        printf("  %s TestDefaultSlab               Run specific test by name\n", argv[0]);
+        printf("  all          Run all tests across all features (default)\n");
         return 0;
     }
 
     if (argc == 2) {
-        const char *arg = argv[1];
-
-        // Is it a feature/suite name?
+        const char      *arg          = argv[1];
         const TestSuite *matchedSuite = TestCliFindSuite(suites, suiteCount, arg);
         if (matchedSuite != NULL) {
             printf("====================================================\n");
             printf(" Running Feature '%s' (%zu tests)\n", matchedSuite->name, matchedSuite->testCount);
             printf("====================================================\n");
-            for (size_t i = 0; i < matchedSuite->testCount; ++i) {
+            for (size_t i = 0u; i < matchedSuite->testCount; ++i) {
                 TestCliRunCase(matchedSuite->name, &matchedSuite->tests[i]);
             }
             printf("====================================================\n");
@@ -265,11 +265,9 @@ static inline int TestCliRunAll(const TestSuite *const *suites,
             return 0;
         }
 
-        // Is it a test name in any suite?
-        for (size_t s = 0; s < suiteCount; ++s) {
+        for (size_t s = 0u; s < suiteCount; ++s) {
             const TestSuite *suite = suites[s];
-            if (!suite) continue;
-            const TestCase *tc = TestCliFindCase(suite, arg);
+            const TestCase  *tc    = (suite != NULL) ? TestCliFindCase(suite, arg) : NULL;
             if (tc != NULL) {
                 printf("Running single test: %s::%s\n", suite->name, tc->name);
                 TestCliRunCase(suite->name, tc);
@@ -284,9 +282,8 @@ static inline int TestCliRunAll(const TestSuite *const *suites,
     }
 
     if (argc == 3) {
-        const char *featureName = argv[1];
-        const char *testName = argv[2];
-
+        const char      *featureName  = argv[1];
+        const char      *testName     = argv[2];
         const TestSuite *matchedSuite = TestCliFindSuite(suites, suiteCount, featureName);
         if (matchedSuite == NULL) {
             fprintf(stderr, "Error: Unknown feature '%s'.\n", featureName);
@@ -294,20 +291,27 @@ static inline int TestCliRunAll(const TestSuite *const *suites,
             return 1;
         }
 
-        const TestCase *tc = TestCliFindCase(matchedSuite, testName);
-        if (tc == NULL) {
-            fprintf(stderr, "Error: Unknown test '%s' in feature '%s'.\n\n", testName, featureName);
-            TestCliListSuite(matchedSuite);
-            return 1;
+        {
+            const TestCase *tc = TestCliFindCase(matchedSuite, testName);
+            if (tc == NULL) {
+                fprintf(stderr, "Error: Unknown test '%s' in feature '%s'.\n\n", testName, featureName);
+                TestCliListSuite(matchedSuite);
+                return 1;
+            }
+            printf("Running single test: %s::%s\n", matchedSuite->name, tc->name);
+            TestCliRunCase(matchedSuite->name, tc);
+            printf("PASSED: %s::%s\n", matchedSuite->name, tc->name);
+            return 0;
         }
-
-        printf("Running single test: %s::%s\n", matchedSuite->name, tc->name);
-        TestCliRunCase(matchedSuite->name, tc);
-        printf("PASSED: %s::%s\n", matchedSuite->name, tc->name);
-        return 0;
     }
 
     fprintf(stderr, "Error: Too many arguments.\n");
     fprintf(stderr, "Usage: %s [OPTIONS] [FEATURE] [TEST_NAME]\n", argv[0]);
     return 1;
 }
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CELS_TEST_CLI_H */

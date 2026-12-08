@@ -1,50 +1,53 @@
-#pragma once
-
-#include "cels.h"
-#include <stdint.h>
-#include <stdbool.h>
-
-/**
- * 1. Local Tree Event: Emitted by a child composable and bubbles up to ancestor composables.
+/** @file event_state.h
+ * @brief 2-tier CELS 1.0 messaging contracts for `cel_example_event`:
+ *        Tier-1 intra-composition signals (`cel_signal` / `cel_connect`) and
+ *        Tier-2 cross-session / cross-thread worker broadcasts (`cel_broadcast` / `cel_subscribe`).
  */
-typedef struct UserActionEvent {
-    int  actionId;
-    int  cost;
-    char actionName[32];
-} UserActionEvent;
+#ifndef CELS_EXAMPLE_EVENT_STATE_H
+#define CELS_EXAMPLE_EVENT_STATE_H
 
-/**
- * 2. Targeted Session Signal: Sent from an external session, thread, or system
- *    directly into a specific target session's inbox.
- */
-typedef struct CombatSignal {
-    int   targetId;
-    float damage;
-    bool  isCritical;
-} CombatSignal;
+#include <cels/cels.h>
 
-typedef struct StartWorkflowSignal {
-    bool active;
-} StartWorkflowSignal;
+/** Tier-1 intra-composition signal (0-lock, 0-frame convergence within one CelSession). */
+CelData(LocalSensorSignal,
+    (CelStr,  source,     { "ProbeEmitter", 12u }),
+    (int32_t, sensorCode, 1),
+    (float,   readingPct, 42.5f)
+);
 
-/**
- * 3. Engine-Wide Broadcast: Dispatched over the global thread-safe bus to
- *    all sessions and background workers across the engine.
- */
-typedef struct AudioBroadcast {
-    char  soundEffect[32];
-    float volume;
-} AudioBroadcast;
+/** Tier-1 zero-field trigger signal (`cel_signal(ResetTelemetrySignal)`). */
+CelData(ResetTelemetrySignal);
 
-/**
- * Reactive application state model tracking activity metrics across all communication scopes.
- */
-CEL_State(EventDemoState) {
-    int  treeEventsHandled;
-    int  sessionSignalsHandled;
-    int  broadcastsHandled;
-    int  workflowStep;
-    char workflowStatus[64];
-    bool taskWorkflowActive;
-    bool taskWorkflowCompleted;
-};
+/** Tier-2 cross-session / cross-thread command broadcast sent over CelEngine's ring bus. */
+CelData(WorkerRateBroadcast,
+    (uint32_t, targetRateHz, 120u),
+    (CelStr,   profileTag,   { "HIGH_RATE", 9u })
+);
+
+/** Tier-2 telemetry sample broadcast published by secondary & threaded worker sessions. */
+CelData(WorkerTelemetryBroadcast,
+    (CelStr,   workerName, { "telemetry_bus", 13u }),
+    (uint32_t, sampleSeq,  1u),
+    (uint32_t, rateHz,     60u),
+    (float,    frameCpuMs, 1.15f)
+);
+
+/** Reactive dashboard state owned by EventAppRoot on the main UI session. */
+CelData(EventDashboardState,
+    (CelStr,   lastSignalSource,   { "None", 4u }),
+    (CelStr,   lastWorkerName,     { "Awaiting worker...", 18u }),
+    (uint32_t, tier1Signals,       0u),
+    (uint32_t, tier2Broadcasts,    0u),
+    (uint32_t, lastWorkerSeq,      0u),
+    (uint32_t, activeWorkerRateHz, 60u),
+    (float,    lastSensorPct,      0.0f),
+    (float,    lastWorkerCpuMs,    0.0f)
+);
+
+/** Worker-local reactive state owned inside each secondary CelEngine worker session. */
+CelData(WorkerTelemetryState,
+    (uint32_t, sampleSeq, 0u),
+    (uint32_t, rateHz,    60u)
+);
+
+#endif /* CELS_EXAMPLE_EVENT_STATE_H */

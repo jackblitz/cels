@@ -1,135 +1,89 @@
-# Tasks & Cooperative Coroutines (`CEL_Task`)
+# 05. Tasks & Cooperative Coroutines (`CelTask`)
 
-Declarative composition is ideal for projecting reactive state into UI or world views. However, real-world applications frequently require **procedural, multi-step asynchronous processes**:
-- Establishing network sockets with handshakes and timeouts.
-- Sequenced cutscenes, scripted NPC behaviors, or boss phases.
-- Timed delays without freezing the main application loop.
-- Multi-step wizards or onboarding flows.
+Declarative composition excels at projecting state into views, while real-world applications also require **multi-step asynchronous workflows**: network handshakes with timeouts, staged file indexing, retry backoffs, and timed sequences.
 
-CELS provides `CEL_Task`, a **lightweight, stack-preserving cooperative coroutine DSL** implemented via fibers. Tasks execute across multiple engine frames without spawning OS threads or blocking the event loop.
+When `CELS_ENABLE_TASKS=ON` (default), CELS 1.0 provides **`CelTask`** — a stackful, fiber-backed cooperative coroutine DSL tied directly to slot-table mount lifetimes.
 
 ---
 
-## 1. The Mental Model of a Task
+## 1. Mental Model of a `CelTask`
 
-Unlike a regular composable that executes immediately from top to bottom every frame, a `CEL_Task`:
-1. **Persists its Execution State**: Uses `CelsTaskState` pinned in slot memory.
-2. **Suspends and Resumes Cooperatively**: Uses `cel_wait(ms)` (monotonic timer delays) or `cel_yield()` (pause until next frame) while keeping the full C stack intact.
-3. **Guarantees Unmount Teardown**: Defines a `cancel { ... }` block that runs if cancelled explicitly **or** if the enclosing composable unmounts!
+Unlike a `CelComposable` that runs from top to bottom during a single evaluation pass, a `CelTask`:
+1. **Preserves Full C Call Stacks**: Local variables, loops, `switch` blocks, and nested C99 helper calls remain intact across suspension points.
+2. **Advances Deterministically on `dtMs`**: `cel_wait(ms)` and `cel_await(..., timeoutMs)` measure virtual elapsed time from `Cel.Session.step(&session, dtMs)`—never calling mid-frame OS wall-clock syscalls or blocking the session thread.
+3. **Guarantees Unmount Teardown (`cel_cancel`)**: If the enclosing composable unmounts while the task is suspended, CELS automatically runs `cel_cancel { ... }` and frees the fiber stack.
 
 ```
-┌────────────────────────────────────────────────────────┐
-│ CEL_Task(NetworkConnectTask, host, port)               │
-│                                                        │
-│  cancel {                                              │
-│      CloseSocket(); // Runs on cancel OR unmount       │
-│  }                                                     │
-│                                                        │
-│  run {                                                 │
-│      ResolveDns(host);                                 │
-│      cel_wait(200);   // Non-blocking 200ms delay      │
-│      Connect(port);                                    │
-│      cel_wait(150);   // Non-blocking 150ms delay      │
-│      while(1) {                                        │
-│          cel_wait(50); // Periodic polling             │
-│          PumpPackets();                                │
-│      }                                                 │
-│  }                                                     │
-└────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────┐
+│ CelTask(HandshakeTask, NetworkState *, net, CelStr, host)      │
+│                                                                │
+│  cel_cancel {                                                  │
+│      /* Runs on unmount OR cel_task_cancel() */                │
+│      cel_mutate(net) { this->connecting = false; }             │
+│  }                                                             │
+│                                                                │
+│  cel_run {                                                     │
+│      cel_wait(200u);                        /* 200 ms delay */ │
+│      HandshakeAck ack = {0};                                   │
+│      if (cel_await(HandshakeAck, &ack, 500u)) {                │
+│          cel_mutate(net) { this->connected = true; }           │
+│      }                                                         │
+│  }                                                             │
+└────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 2. Declaring a Task (`CEL_Task`)
+## 2. Declaring a Task (`CelTask`)
 
-Declare tasks at file scope. You can pass 0, 1, or 2 typed parameters:
+Declare a task at file scope with `0` to `4` typed parameter pairs. The `cel_cancel` block is optional (recommended whenever state or external handles need cleanup on abort):
 
 ```c
-#include "cels.h"
-#include <stdio.h>
+#include <cels/cels.h>
 
-CEL_Task(DownloadTask, const char*, url, int, timeoutMs) {
-    cancel {
-        printf("  [Task] CANCELLED: Aborting download for %s\n", url);
-    }
+typedef enum NetStatus {
+    NET_IDLE       = 0,
+    NET_RESOLVING  = 1,
+    NET_HANDSHAKE  = 2,
+    NET_CONNECTED  = 3,
+    NET_CANCELLED  = 4
+} NetStatus;
 
-    run {
-        printf("  [Task] Initiating download from %s...\n", url);
-        cel_wait(200); /* 200ms connection wait */
+CelData(NetworkState,
+    (CelStr,   endpoint,        { "none", 4u }),
+    (uint32_t, packetsReceived, 0u),
+    (int32_t,  status,          NET_IDLE),
+    (bool,     isConnecting,    false)
+);
 
-        printf("  [Task] Receiving data...\n");
-        cel_wait(300); /* 300ms transfer wait */
-
-        printf("  [Task] Download finished successfully!\n");
-    }
-}
-```
-
----
-
-## 3. Mounting and Executing Tasks
-
-Inside any `CEL_Composition` or `CEL_Composable`, invoke the task with `cel_task(...)`:
-
-```c
-CEL_Composable(DownloadPanel, bool, isDownloading) {
-    if (isDownloading) {
-        /* While isDownloading is true, this task executes step-by-step */
-        cel_task(DownloadTask, "https://api.example.com/data.bin", 5000);
-    }
-}
-```
-
-### Unmount Cancellation in Action
-Notice what happens if `isDownloading` becomes `false` mid-execution:
-1. `DownloadPanel` recomposes and skips the `if (isDownloading)` branch.
-2. The CELS slot table reconciliation notices that `DownloadTask` was not called.
-3. CELS **immediately runs the `cancel { ... }` block** and cleans up the fiber!
-
-> [!IMPORTANT]
-> You never have to manually track cancel tokens across screens. If the user navigates away or toggles off the view, CELS automatically cancels and tears down the task.
-
----
-
-## 4. Real-World Walkthrough: The Network Task
-
-In [`examples/task/app/network_task.h`](file:///D:/cels-workspace/library/cels/examples/task/app/network_task.h), a complete 5-step network connection task demonstrates procedural state progression:
-
-```c
-CEL_Task(NetworkConnectTask, NetworkState*, net, const char*, server, int, port) {
-    cancel {
-        printf("  [NetworkTask] Teardown triggered! Closing socket to %s:%d...\n",
-               server, port);
+CelTask(NetworkConnectTask, NetworkState *, net, CelStr, endpoint) {
+    cel_cancel {
         cel_mutate(net) {
-            this->status = NET_CANCELLED;
+            this->status       = NET_CANCELLED;
             this->isConnecting = false;
         }
     }
 
-    run {
-        /* Step 1: DNS Resolution */
+    cel_run {
         cel_mutate(net) {
-            this->status = NET_RESOLVING;
+            this->endpoint = endpoint;
+            this->status   = NET_RESOLVING;
         }
-        cel_wait(200);
+        cel_wait(200u);
 
-        /* Step 2: TCP Socket */
-        cel_mutate(net) {
-            this->status = NET_CONNECTING;
-        }
-        cel_wait(150);
-
-        /* Step 3: Server Handshake */
         cel_mutate(net) {
             this->status = NET_HANDSHAKE;
         }
-        cel_wait(250);
+        cel_wait(250u);
 
-        /* Step 4: Steady-State Polling */
-        while (1) {
-            cel_wait(100);
+        cel_mutate(net) {
+            this->status = NET_CONNECTED;
+        }
+
+        while (true) {
+            cel_wait(100u);
             cel_mutate(net) {
-                this->packetsReceived++;
+                this->packetsReceived += 1u;
             }
         }
     }
@@ -138,65 +92,58 @@ CEL_Task(NetworkConnectTask, NetworkState*, net, const char*, server, int, port)
 
 ---
 
-## 5. Task Control Operators & Queries
+## 3. Mounting & Observing Tasks (`cel_task`)
 
-CELS provides a rich suite of control operators and query macros:
-
-### Inside the Task Body
-- **`cel_wait(ms)`**: Suspends the fiber until monotonic time advances by `ms` milliseconds. Other composables and frame updates continue running smoothly at 60+ FPS.
-- **`cel_yield()`**: Suspends the fiber until the very next engine frame tick.
-- **`cel_cancel()`**: Aborts execution from within the task and jumps directly into the `cancel { ... }` block.
-- **`cel_wait_for(Type, outPtr)`**: Suspends fiber execution until a child UI event of type `Type` bubbles up to this session. Automatically extracts payload into `*outPtr`.
-- **`cel_wait_signal(Type, outPtr)`**: Suspends fiber execution until an external or inter-session signal of type `Type` arrives on this session.
-- **`cel_wait_broadcast(Type, outPtr)`**: Suspends fiber execution until a global engine broadcast of type `Type` is published.
-- **`cel_wait_for_timeout(Type, outPtr, timeoutMs)`**: Suspends fiber execution until an event of `Type` arrives or `timeoutMs` expires. Returns `true` if event received, `false` on timeout.
-
-> [!TIP]
-> For a full walkthrough and architecture deep-dive of the three messaging channels and fiber waiting, see [08. Events, Signals & Broadcasts](08-events-signals-broadcasts.md).
-
-
-### Outside the Task (UI & Callbacks)
-| Query / Command | Description | Example Use Case |
-| :--- | :--- | :--- |
-| `cel_is_task_running(TaskName)` | Returns `true` if active | Display loading spinners, disable submit button |
-| `cel_is_task_done(TaskName)` | Returns `true` if `run` completed | Show success checkmark, advance to next screen |
-| `cel_is_task_cancelled(TaskName)` | Returns `true` if aborted | Display retry banner |
-| `cel_cancel_task(TaskName)` | Externally cancels the task | "Cancel Download" button callback |
-| `cel_restart_task(TaskName)` | Resets step counter to 0 | "Retry Connection" button callback |
+Invoke `cel_task(TaskName, ...)` inside any `CelComposition` or `CelComposable`. It returns a `CelTaskStatus` value struct (`{ bool isRunning; bool isDone; bool isCancelled; }`) directly in registers:
 
 ```c
-CEL_Composable(SubmitButton) {
-    if (cel_is_task_running(DownloadTask)) {
-        printf("  [Button] Loading... (Disabled)\n");
-    } else {
-        printf("  [Button] Click to Download\n");
+CelComposable(NetworkMonitorPanel, NetworkState *, net) {
+    if (Cel.State.watch(net) == NULL) {
+        return;
+    }
+
+    if (net->isConnecting) {
+        cel_key(CEL_ID("Net_ActiveConnectTask")) {
+            const CelTaskStatus st = cel_task(
+                NetworkConnectTask, net, CelStr("127.0.0.1:7777"));
+            (void)st;
+        }
     }
 }
 ```
 
+### Automatic Unmount Cancellation
+Watch what happens when `net->isConnecting` flips from `true` to `false`:
+1. `NetworkMonitorPanel` re-evaluates and skips `cel_key(CEL_ID("Net_ActiveConnectTask"))`.
+2. `CelPruneSubtree` prunes the task's group and invokes its LIFO cleanup hook.
+3. `cel_cancel { ... }` executes immediately (with `net` and `endpoint` intact in boxed slot storage), setting `status = NET_CANCELLED`, and destroys the fiber stack.
+
 ---
 
-## 6. Best Practices & Pitfalls
+## 4. Coroutine Suspension & Control Operators
 
-### Do This
-- **Always Include a `cancel { ... }` Block**: Any resource opened or allocated during `run` (file handles, network sockets, temporary buffers) must have its teardown in `cancel`.
-- **Use `cel_wait(ms)` for Latency**: Simulate or wait for timeouts using `cel_wait(ms)`. This yields CPU time to other composables and the host loop.
-- **Mutate State to Reflect Progress**: Keep tasks focused on logic. Use `cel_mutate` to update reactive state and let declarative composables render the HUD.
+All five task operators work directly inside `cel_run { ... }` **and** inside ordinary C99 helper functions called by `cel_run`:
 
-### Don't Do That
-- ❌ **Never Call Blocking OS Sleeps**:
-  ```c
-  /* CATASTROPHIC: Freezes the entire engine, host loop, and all rendering! */
-  run {
-      sleep(1); 
-  }
-  ```
-  *Always use `cel_wait(1000)` instead.*
-- ❌ **Don't Use Tasks for Continuous Visual Animations**: Tasks are for chronological, multi-step procedures. For smooth interpolation of health bars or positions, use `cel_transition`.
+| Operator | Signature | Behavior |
+| :--- | :--- | :--- |
+| **`cel_wait`** | `cel_wait(uint32_t delayMs)` | Suspends the fiber until session `elapsedClockMs` advances by `delayMs`. Zero fiber switches occur on intermediate frames while waiting. |
+| **`cel_yield`** | `cel_yield()` | Suspends the fiber for the remainder of the current pass and resumes on the next `step`. |
+| **`cel_await`** | `bool cel_await(Type, &outMsg)` | Suspends the fiber until a signal or broadcast of `Type` arrives on the session, copying the payload into `outMsg`. |
+| **`cel_await` (timed)** | `bool cel_await(Type, &outMsg, uint32_t timeoutMs)` | Suspends until `Type` arrives (`true`) or `timeoutMs` elapses on the session clock (`false`). |
+| **`cel_task_cancel`** | `cel_task_cancel()` | Aborts the active task from any call depth, runs `cel_cancel { ... }`, and terminates the fiber. |
+
+For multi-step event workflows combining `cel_await` with signals and cross-thread broadcasts, see [08. Events, Signals & Broadcasts](08-events-signals-broadcasts.md).
+
+---
+
+## 5. Best Practices & Pitfalls
+
+- **Never Call Blocking OS Sleeps**: Calling OS `sleep` or synchronous blocking socket reads inside `cel_run` stalls the entire session thread. Use `cel_wait(ms)` for delays and offload blocking OS I/O to worker threads publishing `cel_broadcast` messages awaited via `cel_await`.
+- **Wrap Conditional `cel_task` Mounts in `cel_key`**: Keying conditional task branches guarantees clean slot pruning and immediate `cel_cancel` invocation when toggled off.
+- **Freestanding Builds (`-DCELS_ENABLE_TASKS=OFF`)**: On bare-metal targets without fiber contexts, disable `CELS_ENABLE_TASKS` to compile out `src/platform/fiber_platform.c` cleanly.
 
 ---
 
 ## Next Steps
 
-Now that you can run asynchronous procedural flows:
-- Proceed to [06. Transitions & Declarative Motion](06-transitions-and-motion.md) for continuous visual smoothing, retargeting mid-flight, and easing curves.
+- Proceed to [06. Transitions & Declarative Motion](06-transitions-and-motion.md) to pair discrete state changes with smooth, deterministic easing curves via `cel_transition`.

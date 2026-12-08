@@ -1,81 +1,62 @@
-#pragma once
+/** @file terminal.h
+ * @brief Cross-platform CelStr terminal backend (Win32 PDCurses / POSIX ANSI VT100
+ *        interactive TUI + deterministic headless ASCII frame renderer).
+ */
+#ifndef CELS_EXAMPLES_TERMINAL_H
+#define CELS_EXAMPLES_TERMINAL_H
 
 #include <stdbool.h>
-#include <stddef.h>
+#include <stdint.h>
+#include <cels/text/slice.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/**
- * Initializes terminal modes for ANSI escape codes and non-blocking input.
- *
- * @param interactive True to enable VT processing, hide cursor, and position screen.
- */
-void CelsTerminalInit(bool interactive);
+/** Configures whether subsequent CelTerminalInit calls may enter interactive TTY mode. */
+void CelTerminalConfigure(bool allowInteractive);
 
-/**
- * Restores original terminal modes and restores the cursor.
- */
-void CelsTerminalRestore(void);
+/** Returns true when interactive TTY mode is permitted by the active runner configuration. */
+bool CelTerminalIsInteractiveConfigured(void);
 
-/**
- * Polls for a key press without blocking.
- *
- * @return Key character code, or 0 if no key available.
- */
-int CelsTerminalPollKey(void);
+/** Initializes the terminal display and non-blocking keyboard input when interactive. */
+void CelTerminalInit(bool interactive);
 
-/**
- * Suspends thread execution for ms milliseconds.
- */
-void CelsTerminalSleepMs(int ms);
+/** Restores terminal modes, shows the cursor, and flushes output (safe idempotent no-op). */
+void CelTerminalShutdown(void);
 
-/**
- * Begins a TUI window frame, repositioning the cursor to the top-left (1,1).
- */
-void CelsTerminalBeginFrame(void);
+/** Begins a new TUI frame (clears/repositions in interactive mode). */
+void CelTerminalBeginFrame(void);
 
-/**
- * Completes a TUI window frame, erasing any stale content and flushing stdout.
- */
-void CelsTerminalEndFrame(void);
+/** Finishes a TUI frame and flushes pending terminal output. */
+void CelTerminalEndFrame(void);
 
-/**
- * Draws the top border and title header of the window box.
- */
-void CelsTerminalDrawHeader(const char *title, const char *profile);
+/** Polls for a single non-blocking key code; returns 0 when no key is available. */
+int32_t CelTerminalPollKey(void);
 
-/**
- * Draws a formatted content line padded to the box width with borders.
- */
-void CelsTerminalDrawLine(const char *fmt, ...);
+/** Suspends the calling thread for `ms` milliseconds during interactive frame pacing. */
+void CelTerminalSleepMs(uint32_t ms);
 
-/**
- * Draws an empty content line with left and right borders.
- */
-void CelsTerminalDrawEmptyLine(void);
+/** Draws the top border and header banner (`title` on the left, `subtitle` on the right). */
+void CelTerminalDrawHeader(CelStr title, CelStr subtitle);
 
-/**
- * Draws a horizontal divider line inside the window box.
- */
-void CelsTerminalDrawDivider(void);
+/** Draws a single content row padded cleanly inside the box borders. */
+void CelTerminalDrawLine(CelStr text);
 
-/**
- * Draws an ASCII/ANSI progress bar line inside the window box.
- *
- * @param label   Field name (e.g. "Health" or "Progress").
- * @param current Current value.
- * @param max     Maximum value.
- * @param extra   Optional trailing label (e.g. curve name or latency).
- */
-void CelsTerminalDrawProgressBar(const char *label, float current, float max, const char *extra);
+/** Draws an empty spacer row inside the box borders. */
+void CelTerminalDrawEmptyLine(void);
 
-/**
- * Draws the bottom footer line with control hints and closes the window box.
- */
-void CelsTerminalDrawFooter(const char *controls);
+/** Draws a horizontal section divider across the TUI frame. */
+void CelTerminalDrawDivider(void);
+
+/** Draws a 20-cell progress bar with percentage and trailing `suffix` annotation. */
+void CelTerminalDrawProgressBar(CelStr label, float current, float max, CelStr suffix);
+
+/** Draws the bottom control-hint footer and closes the TUI box border. */
+void CelTerminalDrawFooter(CelStr controls);
 
 #ifdef __cplusplus
 }
 #endif
+
+#endif /* CELS_EXAMPLES_TERMINAL_H */

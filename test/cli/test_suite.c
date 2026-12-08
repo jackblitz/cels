@@ -1,10 +1,10 @@
-#include "cli/test_cli.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 
 #include <assert.h>
+#include "cli/test_cli.h"
 
-/**
- * Validates that case-insensitive string matching works correctly.
- */
 static void TestCliCaseInsensitiveMatching(void) {
     assert(TestCliStringEqualsIgnoreCase("slab", "slab"));
     assert(TestCliStringEqualsIgnoreCase("slab", "SLAB"));
@@ -16,32 +16,31 @@ static void TestCliCaseInsensitiveMatching(void) {
     assert(!TestCliStringEqualsIgnoreCase("slab", NULL));
 }
 
-/**
- * Validates suite lookup by name across registered suites.
- */
 static void TestCliCaseFindSuite(void) {
-    const TestSuite *dummySuites[] = {
+    const TestSuite *sampleSuites[] = {
         GetCliTestSuite(),
+        GetBaseTestSuite(),
         GetSlabTestSuite(),
-        GetSlotTableTestSuite()
+        GetStateMigrationTestSuite()
     };
-    const size_t count = sizeof(dummySuites) / sizeof(dummySuites[0]);
+    const size_t count = sizeof(sampleSuites) / sizeof(sampleSuites[0]);
 
-    const TestSuite *foundSlab = TestCliFindSuite(dummySuites, count, "slab");
+    const TestSuite *foundSlab = TestCliFindSuite(sampleSuites, count, "slab");
     assert(foundSlab != NULL);
     assert(strcmp(foundSlab->name, "slab") == 0);
 
-    const TestSuite *foundCliUpper = TestCliFindSuite(dummySuites, count, "CLI");
+    const TestSuite *foundBaseUpper = TestCliFindSuite(sampleSuites, count, "BASE");
+    assert(foundBaseUpper != NULL);
+    assert(strcmp(foundBaseUpper->name, "base") == 0);
+
+    const TestSuite *foundCliUpper = TestCliFindSuite(sampleSuites, count, "CLI");
     assert(foundCliUpper != NULL);
     assert(strcmp(foundCliUpper->name, "cli") == 0);
 
-    const TestSuite *notFound = TestCliFindSuite(dummySuites, count, "nonexistent");
+    const TestSuite *notFound = TestCliFindSuite(sampleSuites, count, "nonexistent");
     assert(notFound == NULL);
 }
 
-/**
- * Validates individual test case lookup within a suite.
- */
 static void TestCliCaseFindCase(void) {
     const TestSuite *slabSuite = GetSlabTestSuite();
     assert(slabSuite != NULL);
@@ -58,30 +57,33 @@ static void TestCliCaseFindCase(void) {
     assert(tcMissing == NULL);
 }
 
-/**
- * Validates suite integrity and test counts across all registered suites.
- */
 static void TestCliSuiteCount(void) {
     const TestSuite *suites[] = {
         GetCliTestSuite(),
-        GetSlotTableTestSuite(),
+        GetBaseTestSuite(),
+        GetMemoryTestSuite(),
+        GetTextTestSuite(),
+        GetDataTestSuite(),
+        GetContainerTestSuite(),
         GetSlabTestSuite(),
+        GetTreeTestSuite(),
         GetLifecycleTestSuite(),
         GetStateLifetimeTestSuite(),
-        GetTreeTestSuite(),
-        GetBenchmarkTestSuite(),
-        GetHotReloadTestSuite(),
-        GetTaskTestSuite(),
+        GetStateHoistingTestSuite(),
+        GetStateMigrationTestSuite(),
+        GetEventTestSuite(),
         GetTransactionTestSuite(),
-        GetTransitionTestSuite()
+        GetTransitionTestSuite(),
+        GetTaskTestSuite(),
+        GetBenchmarkTestSuite()
     };
     const size_t count = sizeof(suites) / sizeof(suites[0]);
-    assert(count == 11);
+    assert(count == 17u);
 
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0u; i < count; ++i) {
         assert(suites[i] != NULL);
         assert(suites[i]->name != NULL);
-        assert(suites[i]->testCount > 0);
+        assert(suites[i]->testCount > 0u);
         assert(suites[i]->tests != NULL);
     }
 }
@@ -90,14 +92,14 @@ static const TestCase s_cliTests[] = {
     { "TestCliCaseInsensitiveMatching", "Case-insensitive string comparison helper", TestCliCaseInsensitiveMatching },
     { "TestCliCaseFindSuite", "Suite lookup by name across registry", TestCliCaseFindSuite },
     { "TestCliCaseFindCase", "Test case lookup within suites", TestCliCaseFindCase },
-    { "TestCliSuiteCount", "Verify registered suites and test count integrity", TestCliSuiteCount }
+    { "TestCliSuiteCount", "Verify all 17 registered CELS 1.0 suites and test counts", TestCliSuiteCount }
 };
 
 static const TestSuite s_cliSuite = {
-    .name = "cli",
-    .description = "Test CLI framework, argument dispatch and lookup",
-    .tests = s_cliTests,
-    .testCount = sizeof(s_cliTests) / sizeof(s_cliTests[0])
+    .name        = "cli",
+    .description = "Test CLI framework, argument dispatch and suite registry",
+    .tests       = s_cliTests,
+    .testCount   = sizeof(s_cliTests) / sizeof(s_cliTests[0])
 };
 
 const TestSuite *GetCliTestSuite(void) {
@@ -107,17 +109,22 @@ const TestSuite *GetCliTestSuite(void) {
 int main(int argc, char **argv) {
     const TestSuite *suites[] = {
         GetCliTestSuite(),
-        GetSlotTableTestSuite(),
+        GetBaseTestSuite(),
+        GetMemoryTestSuite(),
+        GetTextTestSuite(),
+        GetDataTestSuite(),
+        GetContainerTestSuite(),
         GetSlabTestSuite(),
+        GetTreeTestSuite(),
         GetLifecycleTestSuite(),
         GetStateLifetimeTestSuite(),
-        GetTreeTestSuite(),
-        GetBenchmarkTestSuite(),
-        GetHotReloadTestSuite(),
-        GetTaskTestSuite(),
+        GetStateHoistingTestSuite(),
+        GetStateMigrationTestSuite(),
+        GetEventTestSuite(),
         GetTransactionTestSuite(),
         GetTransitionTestSuite(),
-        GetEventTestSuite()
+        GetTaskTestSuite(),
+        GetBenchmarkTestSuite()
     };
     const size_t suiteCount = sizeof(suites) / sizeof(suites[0]);
     return TestCliRunAll(suites, suiteCount, argc, argv);

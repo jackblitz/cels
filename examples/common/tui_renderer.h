@@ -1,92 +1,73 @@
-#pragma once
+/** @file tui_renderer.h
+ * @brief Declarative CELS 1.0 TUI widget helpers (TuiWindow, TuiLine,
+ *        TuiProgressBar, TuiBadge, TuiDivider, TuiFooter) using CelLifecycle
+ *        (`onAttach` / `onDetach`), `cel_has`, and zero-arena `CelString.format`.
+ */
+#ifndef CELS_EXAMPLES_TUI_RENDERER_H
+#define CELS_EXAMPLES_TUI_RENDERER_H
 
-#include "cels.h"
+#include <cels/cels.h>
 #include "terminal.h"
-#include <stdio.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+/** Reconciled TUI panel component attached declaratively via `cel_has`. */
+CelData(TuiPanelComponent,
+    (CelStr, title,    { "CELS TUI", 8u }),
+    (CelStr, subtitle, { "v1.0.0",   6u }),
+    (bool,   mounted,  true)
+);
 
-/**
- * Native Curses / Terminal Display Lifecycle.
- *
- * Demonstrates how to bridge external render and windowing backends
- * (ncurses, PDCurses, Raylib, SDL, Vulkan) into CELS using cel_lifecycle:
- * - Mount: Invoked when the TUI renderer enters the active composable tree.
- * - Unmount: Invoked when the root composition unmounts on shutdown.
- */
-CEL_Lifecycle(TuiRendererLifecycle, void*, unused) {
-    (void)unused;
-    mount {
-        CelsTerminalInit(true);
+/** Bridges terminal display initialization/shutdown to the reactive session tree. */
+CelLifecycle(TuiRendererLifecycle) {
+    onAttach {
+        CelTerminalInit(CelTerminalIsInteractiveConfigured());
     }
-    unmount {
-        CelsTerminalRestore();
+    onDetach {
+        CelTerminalShutdown();
     }
 }
 
-/**
- * Declarative TUI Composables:
- */
-
-/**
- * Top-level TUI Window Composable.
- *
- * Mounts the display backend lifecycle, begins the double-buffered frame,
- * and renders the top header banner.
- */
-CEL_Composable(TuiWindow, const char*, title, const char*, profile) {
-    cel_lifecycle(TuiRendererLifecycle, NULL);
-    CelsTerminalBeginFrame();
-    CelsTerminalDrawHeader(title, profile);
+/** Opens a TUI window frame, attaches terminal lifecycle & component metadata, and draws header. */
+CEL_INLINE void TuiWindow(CelStr title, CelStr subtitle) {
+    cel_lifecycle(TuiRendererLifecycle);
+    cel_has(TuiPanelComponent,
+        .title    = title,
+        .subtitle = subtitle,
+        .mounted  = true
+    );
+    CelTerminalBeginFrame();
+    CelTerminalDrawHeader(title, subtitle);
 }
 
-/**
- * Renders a single text line inside the TUI window frame.
- */
-CEL_Composable(TuiLine, const char*, text) {
-    CelsTerminalDrawLine("%s", text ? text : "");
+/** Renders a single formatted or literal CelStr line inside the active TUI window. */
+CEL_INLINE void TuiLine(CelStr text) {
+    CelTerminalDrawLine(text);
 }
 
-/**
- * Renders an internal horizontal dividing border.
- */
-CEL_Composable(TuiDivider) {
-    CelsTerminalDrawDivider();
+/** Renders a horizontal divider across the active TUI window. */
+CEL_INLINE void TuiDivider(void) {
+    CelTerminalDrawDivider();
 }
 
-/**
- * Renders an empty spacer line.
- */
-CEL_Composable(TuiEmptyLine) {
-    CelsTerminalDrawEmptyLine();
+/** Renders a blank spacer row inside the active TUI window. */
+CEL_INLINE void TuiEmptyLine(void) {
+    CelTerminalDrawEmptyLine();
 }
 
-/**
- * Renders an animated ASCII / colored progress bar.
- */
-CEL_Composable(TuiProgressBar, const char*, label, float, current, float, max, const char*, extra) {
-    CelsTerminalDrawProgressBar(label, current, max, extra);
+/** Renders a 20-cell progress bar with percentage and trailing annotation. */
+CEL_INLINE void TuiProgressBar(CelStr label, float current, float max, CelStr suffix) {
+    CelTerminalDrawProgressBar(label, current, max, suffix);
 }
 
-/**
- * Renders the bottom footer with keyboard controls and flushes the frame buffer.
- */
-CEL_Composable(TuiFooter, const char*, controls) {
-    CelsTerminalDrawFooter(controls);
-    CelsTerminalEndFrame();
+/** Renders a bracketed `[TAG] detail` status badge line using the 256 KiB TLS scratch ring. */
+CEL_INLINE void TuiBadge(CelStr tag, CelStr detail) {
+    CelTerminalDrawLine(
+        CelString.format("[%.*s] %.*s", CEL_STR_FMT(tag), CEL_STR_FMT(detail)));
 }
 
-/**
- * Convenience macro for formatted text lines.
- */
-#define TuiPrint(fmt, ...) do { \
-    char _tui_fmt_buf[128]; \
-    snprintf(_tui_fmt_buf, sizeof(_tui_fmt_buf), (fmt), __VA_ARGS__); \
-    TuiLine(_tui_fmt_buf); \
-} while (0)
-
-#ifdef __cplusplus
+/** Renders the control-hint footer and flushes the completed TUI frame. */
+CEL_INLINE void TuiFooter(CelStr controls) {
+    CelTerminalDrawFooter(controls);
+    CelTerminalEndFrame();
 }
-#endif
+
+#endif /* CELS_EXAMPLES_TUI_RENDERER_H */

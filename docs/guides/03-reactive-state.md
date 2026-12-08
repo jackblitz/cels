@@ -1,247 +1,174 @@
-# Reactive State Management
+# 03. Reactive State Management
 
-State management in CELS is designed to be **cache-friendly, lock-free, and type-safe in pure C99**.
-
-CELS uses a **double-buffered reactive model**: reads are lock-free and hit the front buffer, while writes stage into the back buffer. Modern CELS emphasizes **State Hoisting** (`cel_state`, `Cel.State.Watch(ptr)`, `cel_mutate(ptr)`), eliminating string lookups, hash collisions, and manual key management.
+State management in CELS 1.0 combines **double-buffered reactive state cells** (`frontBuffer` / `backBuffer`) with **`CelData` defaults and reflection**, **positional State Hoisting (`cel_state`)**, and **pointer-validated leaf subscriptions (`Cel.State.watch(ptr)`)**.
 
 ---
 
 ## 1. The Double-Buffering Mental Model
 
-Every reactive state cell in CELS maintains two memory buffers:
+Every reactive state cell allocated by `cel_state(T)` maintains two aligned buffers inside the session's nonmoving arena:
 
 ```
-┌────────────────────────────────────────────────────────┐
-│                   CELS STATE CELL                      │
-│                                                        │
-│  FRONT BUFFER (Committed Snapshot)                     │
-│  [ x: 10, y: 20, isAlive: true ]                       │
-│    ▲                                                   │
-│    │ Lock-free reads during recomposition              │
-│    │ `Cel.State.Watch(player)` or `cel_get_state(id, Type)`  │
-│                                                        │
-│  BACK BUFFER (Staged Modifications)                    │
-│  [ x: 15, y: 20, isAlive: true ]                       │
-│    ▲                                                   │
-│    │ Staged mutations via `cel_mutate(player)`         │
-│    │ (invalidates observing composables)               │
-└────┼───────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────┐
+│                       CelStateCell (T)                         │
+│                                                                │
+│  frontBuffer (Immutable Published Snapshot)                    │
+│  [ count: 10, zoom: 1.0f, showGrid: true ]                     │
+│    ▲                                                           │
+│    │ Lock-free pointer read during evaluation                  │
+│    │ Subscribed narrowly via Cel.State.watch(ptr)              │
+│                                                                │
+│  backBuffer (Staged Mutation Workspace)                        │
+│  [ count: 15, zoom: 1.0f, showGrid: true ]                     │
+│    ▲                                                           │
+│    │ Staged writes inside cel_mutate(ptr) { this->... }        │
+└────┼───────────────────────────────────────────────────────────┘
      │
-     │ Frame boundary: Double buffers SWAP atomically!
-     ▼
+     ▼ Pass boundary: memcmp(front, back) != 0 -> memcpy & queue watchers!
 ```
 
-1. **Recomposition Phase (Reads)**: Composables call `Cel.State.Watch(ptr)` to read the stable front buffer. CELS records the calling composable group as a subscriber.
-2. **Mutation Phase (Writes)**: User input, host tick, or tasks invoke `cel_mutate(ptr)`. The mutation applies to the back buffer, and all registered observers are flagged dirty.
-3. **Commit Phase (Swap)**: At the frame boundary, buffers swap. Only the dirty composables recompose on the next tick.
+1. **Evaluation Phase (Reads)**: Composables read `const T *` pointers referencing `frontBuffer`, which never changes mid-pass.
+2. **Mutation Phase (Writes)**: Signal handlers (`cel_connect`), broadcast subscribers (`cel_subscribe`), `CelTask` coroutines, and host callbacks stage edits into `backBuffer` via `cel_mutate(ptr)`.
+3. **Publish Phase (`memcmp` Diff)**: At pass boundaries inside `Cel.Session.step`, CELS compares `frontBuffer` and `backBuffer` with `memcmp`. Only cells whose bytes actually changed are published and invalidate their subscribed watchers.
 
 ---
 
-## 2. Declaring State Structs (`CEL_State`)
+## 2. Declaring State Models with `CelData`
 
-Declare your state models at file or header scope using `CEL_State`:
-
-```c
-#pragma once
-#include "cels.h"
-
-CEL_State(PlayerState) {
-    float posX;
-    float posY;
-    int   health;
-    bool  isShieldActive;
-};
-```
-
-`CEL_State(TypeName)` automatically creates a typedef and struct definition formatted for cache-alignment in CELS.
-
----
-
-## 3. Idiomatic Pattern: State Hoisting (Zero String IDs)
-
-The primary and most idiomatic pattern in CELS is **State Hoisting**:
-1. Allocate state at the nearest common ancestor with `cel_state`.
-2. Pass the typed pointer down to child composables via normal arguments.
-3. Children subscribe by calling `Cel.State.Watch(ptr)`.
-4. Anyone mutates the state directly with `cel_mutate(ptr)`.
-
-### Step 1: Hoisting State with `cel_state`
-
-Allocate state in the parent composition or container composable:
+Declare every reactive state struct with `CelData`. In a single declaration, `CelData` generates:
+1. `typedef struct Name { ... } Name;`
+2. Authored default values (`_CelDefaults_Name`) used automatically by `cel_state(Name)` and `CelInit(Name, ...)`.
+3. A `CelStructSchema` reflection table (`cel_schema(Name)`) enabling runtime inspection and automatic field migration.
 
 ```c
-CEL_Composition(GameView) {
-    /* Pinned to this slot, auto-generated unique ID, auto-cleanup on unmount */
-    PlayerState *player = cel_state(PlayerState, {
-        .posX = 100.0f,
-        .posY = 200.0f,
-        .health = 100,
-        .isShieldActive = false
-    });
+#include <cels/cels.h>
 
-    /* Hoist state pointer down the tree */
-    PlayerHUD(player);
-    PlayerAvatar(player);
-}
+CelData(CameraHudState,
+    (float,   yawDeg,    0.0f),
+    (float,   pitchDeg, -15.0f),
+    (float,   fovDeg,    60.0f),
+    (int32_t, presetIdx, 0),
+    (bool,    locked,    false)
+);
 ```
-
-### Step 2: Subscribing with `Cel.State.Watch(ptr)`
-
-In child composables, call `Cel.State.Watch(ptr)`. CELS checks the bounded session
-registry for the live pointer, then subscribes this composable to changes. It does
-not allocate or inspect memory before the supplied pointer. Invalid context, foreign
-storage and exhausted subscriptions return NULL with a diagnostic:
-
-```c
-CEL_Composable(PlayerHUD, const PlayerState*, player) {
-    /* Registers reactive subscription */
-    Cel.State.Watch(player);
-    if (!player) return;
-
-    printf("  [HUD] Health: %d | Shield: %s\n",
-           player->health, player->isShieldActive ? "ON" : "OFF");
-}
-```
-
-### Step 3: Direct Mutation with `cel_mutate(ptr)`
-
-Whenever an event occurs (keyboard press, network packet, collision), mutate the hoisted pointer directly:
-
-```c
-/* Direct mutation block: 'this' is a typed pointer to the back buffer */
-cel_mutate(player) {
-    this->health -= 15;
-    if (this->health < 0) this->health = 0;
-}
-```
-
-> [!TIP]
-> Inside `cel_mutate(ptr) { ... }`, the compiler provides a typed `this` pointer pointing directly to the cell's mutable back buffer. You don't need to specify the type or pass a session pointer!
-
----
-
-## 4. Local Slot Memory: `cel_remember`
-
-When a composable needs local memory that persists across recompositions without being shared across the tree (e.g. click counts, UI scroll offsets, scratch buffers), use `cel_remember`:
-
-```c
-CEL_Composable(ClickCounter) {
-    /* Preserved across frames in the composable's slot table gap buffer */
-    int *clicks = cel_remember(int, 0);
-
-    printf("Button clicked %d times\n", *clicks);
-}
-```
-
-### Optional Destruction Hook
-
-You can pass a third argument to `cel_remember` to clean up resources when the composable unmounts:
-
-```c
-static void FreeBuffer(void *instance, CelsSession *session CELS_UNUSED) {
-    free(*(char**)instance);
-}
-
-CEL_Composable(DynamicWidget) {
-    char **buffer = cel_remember(char*, malloc(256), FreeBuffer);
-    /* buffer will be freed automatically if DynamicWidget is unmounted */
-}
-```
-
----
-
-## 5. Session State & Type-Based Registry (`cel_remember_state`)
-
-When state represents global application singleton data (e.g. window status, global audio settings, cross-session bridges), use session state.
-
-### Initializing Singleton Session State (Zero IDs)
-`cel_remember_state(Type, ...)` automatically derives a stable 64-bit key from the Type name via compile-time FNV-1a hashing:
-```c
-WindowState *win = cel_remember_state(WindowState, {
-    .isOpen = true,
-    .showBadge = true,
-    .width = 800,
-    .height = 600
-});
-```
-
-### Reading Without Subscribing: `cel_get_state(Type)`
-If you only need to inspect state without triggering recomposition on change (e.g. in evaluation predicates or host checks):
-```c
-CEL_Evaluation(WindowEval) {
-    /* Does NOT subscribe WindowEval to future mutations */
-    const WindowState *win = cel_get_state(WindowState);
-    return (win == NULL || win->isOpen);
-}
-```
-
-### Cross-Session Communication: Signals instead of Multi-Session Mutate
 
 > [!IMPORTANT]
-> **The Actor Model Principle**: Sessions **only mutate their own state** (`cel_mutate(ptr)`).
-> External callers (the host loop, other sessions, or background threads) must **never directly mutate** another session's state. Instead, send a targeted discrete signal via `cel_signal(session, SignalType, ...)`. The target session handles the signal via `cel_connect()` and mutates its own state locally:
+> Order struct fields from widest alignment to narrowest (`64-bit` $\rightarrow$ `32-bit / float` $\rightarrow$ `16-bit` $\rightarrow$ `8-bit / bool`) so no uninitialized compiler padding holes exist inside byte-diffed state structs.
+
+---
+
+## 3. Idiomatic State Hoisting (`cel_state`, `Cel.State.watch`, `cel_mutate`)
+
+State Hoisting eliminates global string keys, hash collisions, and full-tree re-renders:
+
+### Step 1: Hoist State at the Lowest Common Owner (`cel_state`)
+
+`cel_state(Type)` allocates a double-buffered cell pinned to the current slot, seeds it from `CelData` defaults (or named zero-preserving overrides), and returns the `frontBuffer` pointer **without** subscribing the owner:
 
 ```c
-/* 1. Define discrete signal payload */
-typedef struct WindowActionSignal {
-    int action;
-} WindowActionSignal;
+CelData(AdjustYawSignal, (float, deltaDeg, 0.0f));
+CelData(ResetCameraSignal);
 
-/* 2. From host loop: send signal to session */
-CelsSession *session = cel_get_session(&engine, "main");
-cel_signal(session, WindowActionSignal, { .action = WINDOW_ACTION_CLOSE });
+CelComposition(CameraWorkspace) {
+    /* Seeded automatically: yawDeg=0, pitchDeg=-15, fovDeg=60, presetIdx=0, locked=false */
+    CameraHudState *cam = cel_state(CameraHudState);
 
-/* 3. Inside session composition: connect to signal and mutate local state */
-CEL_Composition(WindowComposition) {
-    WindowState *win = cel_remember_state(WindowState, { .isOpen = true });
-
-    cel_connect(WindowActionSignal, sig) {
-        if (sig->action == WINDOW_ACTION_CLOSE) {
-            cel_mutate(win) {
-                this->isOpen = false;
+    cel_connect(AdjustYawSignal, sig) {
+        cel_mutate(cam) {
+            if (!this->locked) {
+                this->yawDeg += sig->deltaDeg;
             }
         }
     }
 
-    WindowContent(win);
+    cel_connect(ResetCameraSignal) {
+        cel_mutate(cam) {
+            *this = CelInit(CameraHudState, .fovDeg = 60.0f);
+        }
+    }
+
+    /* Pass pointer down to narrow child consumers: */
+    CameraAngleReadout(cam);
+    CameraLockBadge(cam);
 }
 ```
 
-This preserves strict actor encapsulation, thread safety across concurrent sessions, and ensures the target session can validate, filter, and transition its state safely.
+You can also override specific initial fields at creation time while preserving explicit `0`, `0.0f`, and `false` overrides:
 
-### Tier 3 Internal Plumbing: `cels_session_mutate`
-For raw test fixtures or internal low-level engine harnesses operating without composables, CELS provides `cels_session_mutate`:
 ```c
-cels_session_mutate(&session, CEL_ID("FixtureState"), FixtureState) {
-    this->testVal = 42;
+CameraHudState *orthoCam = cel_state(CameraHudState, .pitchDeg = 0.0f, .locked = true);
+```
+
+### Step 2: Subscribe at the Narrowest Leaf (`Cel.State.watch(ptr)`)
+
+Inside leaf composables that read `*cam`, call `Cel.State.watch(cam)`:
+
+```c
+CelComposable(CameraAngleReadout, const CameraHudState *, cam) {
+    if (Cel.State.watch(cam) == NULL) {
+        return;
+    }
+
+    const CelStr line = CelString.format(
+        "Yaw: %.1f deg | Pitch: %.1f deg | FOV: %.0f",
+        cam->yawDeg, cam->pitchDeg, cam->fovDeg
+    );
+    printf("%.*s\n", CEL_STR_FMT(line));
 }
 ```
-In standard application code, always use hoisted `cel_mutate(ptr)` and signals.
 
+**Safety Guarantees of `Cel.State.watch(ptr)`**:
+- Validates `ptr` against the active session's bounded `stateCells` registry—never dereferencing memory before arbitrary caller pointers.
+- Returns `NULL` and records an actionable `CelError` diagnostic if called outside an active composable, passed an unverified stack/heap pointer, or if watcher capacity is exhausted (`NULL` input is a quiet no-op returning `NULL`).
+- Subscribes **only** `CameraAngleReadout`, so mutating `cam` skips unrelated siblings under `CameraWorkspace` in $O(1)$.
+
+### Step 3: Stage Mutations (`cel_mutate(ptr)`)
+
+Inside `cel_mutate(ptr) { ... }`, `this` is a typed mutable pointer to the cell's `backBuffer`:
+
+```c
+cel_mutate(cam) {
+    this->yawDeg   = 45.0f;
+    this->presetIdx = 1;
+}
+```
+
+- **Where `cel_mutate` Is Allowed**: Inside `cel_connect`, `cel_subscribe`, `CelTask` (`cel_run` / `cel_cancel`), `onAttach`, or host callbacks outside render evaluation.
+- **Where `cel_mutate` Is Forbidden**: Unconditionally inside a `CelComposition` or `CelComposable` render body (enforced by runtime assertion).
 
 ---
 
-## 6. Best Practices & Pitfalls
+## 4. Private Per-Node Slot Memory (`cel_remember`)
 
-### Do This
-- **Prefer State Hoisting**: Use `cel_state` and pass pointers down. It is faster, type-safe, eliminates string typos, and scopes state lifetime to the declaring composable.
-- **Mutate in Event Callbacks**: Mutate state in response to inputs, task yields, or external callbacks. Avoid mutating state directly in the render/composition body to prevent infinite recomposition loops.
-- **Read Constantly, Mutate Once**: Read data freely with `Cel.State.Watch`. Multiple reads in the same frame are lock-free and hit the front buffer.
+When a composable needs private persistent storage across frames that does *not* notify other composables (such as cached measurements, local counters, or opaque handles), use `cel_remember(Type, init[, onDestroy])`:
 
-### Don't Do That
-- ❌ **Never Cast Away `const` to Write Directly**:
-  ```c
-  /* DANGEROUS: Bypasses double-buffering, causes tearing, drops reactivity! */
-  PlayerState *p = (PlayerState*)Cel.State.Watch(player);
-  p->health = 50; 
-  ```
-  *Always use `cel_mutate(player) { this->health = 50; }`.*
-- ❌ **Don't Create Global IDs for Local Widgets**:
-  Avoid creating `#define CEL_MyButton1 CEL_ID(...)` for every minor widget. Use `cel_remember` for private component state or `cel_state` for parent-child groups.
+```c
+static void DestroyScratchHandle(void *slotPtr, CelSession *session) {
+    (void)session;
+    uint32_t *id = (uint32_t *)slotPtr;
+    if (id != NULL && *id != 0u) {
+        *id = 0u;
+    }
+}
+
+CelComposable(PerfCounterBadge) {
+    uint32_t *evalCount = cel_remember(uint32_t, 0u);
+    uint32_t *handleId  = cel_remember(uint32_t, 101u, DestroyScratchHandle);
+    (*evalCount)++;
+    (void)handleId;
+}
+```
+
+---
+
+## 5. Best Practices & Anti-Patterns
+
+- **Never Cast Away `const` on `frontBuffer` Pointers**: Writing directly to `(CameraHudState *)cam` corrupts the published snapshot, bypasses `memcmp` dirty tracking, and drops reactive invalidations. Always stage changes through `cel_mutate(ptr)`.
+- **Respect Actor Boundaries Across Sessions**: Each `CelSession` mutates only its own `cel_state` cells on its owning thread. Cross-session and background-thread updates publish messages via `cel_broadcast` and mutate locally inside `cel_subscribe`.
+- **Keep 60+ FPS Continuous Simulation Out of UI `cel_state`**: Use `cel_state` for discrete structural and UI state changes, `cel_transition` for eased scalar presentation, and dedicated simulation loops/systems for per-frame physics transforms.
 
 ---
 
 ## Next Steps
 
-Now that you've mastered state:
-- Proceed to [04. Resource Lifecycles](04-lifecycles.md) to manage native GPU handles, audio voices, and system resources tied to composable mounting and unmounting.
+- Proceed to [04. Resource Lifecycles](04-lifecycles.md) to pair native resource acquisition and LIFO teardown with `onAttach`, `onEnter`, `onExit`, `onDetach`, and `CelLifecycle`.

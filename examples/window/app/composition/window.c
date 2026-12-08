@@ -1,43 +1,53 @@
+/** @file window.c
+ * @brief Root composition for cel_example_window in top-down reading order.
+ */
 #include "window.h"
 #include "window_content.h"
 #include "common_events.h"
-#include <stdio.h>
 
-CEL_Evaluation(WindowEval) {
-    const WindowState *state = cel_get_state(WindowState);
-    return (state == NULL || state->isOpen);
-}
+/* Section 1 — Static Forward Declarations */
+static void DispatchWindowKey(int32_t key);
+static void ApplyWindowAction(WindowState *win, int32_t action);
 
-CEL_Composition(WindowComposition) {
-    WindowState *win = cel_remember_state(WindowState, {
-        .nativeHandle = (void*)0x12345678,
-        .width        = 800,
-        .height       = 600,
-        .isOpen       = true,
-        .showBadge    = true
-    });
+/* Section 2 — Public Root CelComposition (First Function in the File) */
+CelComposition(WindowAppRoot) {
+    WindowState *win = cel_state(WindowState);
 
-    /* 1. React to common keyboard signals from host */
-    cel_connect(CelsKeySignal, sig) {
-        if (sig->key == 'b' || sig->key == 'B') {
-            cel_mutate(win) {
-                this->showBadge = !this->showBadge;
-            }
-        }
+    cel_connect(CelKeySignal, sig) {
+        DispatchWindowKey(sig->key);
     }
 
-    /* 2. React to external window command signals */
     cel_connect(WindowActionSignal, sig) {
-        if (sig->action == WINDOW_ACTION_TOGGLE_BADGE) {
-            cel_mutate(win) {
-                this->showBadge = !this->showBadge;
-            }
-        } else if (sig->action == WINDOW_ACTION_CLOSE) {
-            cel_mutate(win) {
-                this->isOpen = false;
-            }
-        }
+        ApplyWindowAction(win, sig->action);
     }
 
     WindowContent(win);
+}
+
+/* Section 3 — Signal Dispatch & Staged Mutation Helpers */
+static void DispatchWindowKey(int32_t key) {
+    if (key == 'b' || key == 'B') {
+        cel_signal(WindowActionSignal, .action = WINDOW_ACTION_TOGGLE_BADGE);
+    } else if (key == '+' || key == '=') {
+        cel_signal(WindowActionSignal, .action = WINDOW_ACTION_INCREMENT);
+    } else if (key == '-' || key == '_') {
+        cel_signal(WindowActionSignal, .action = WINDOW_ACTION_DECREMENT);
+    } else if (key == 'q' || key == 'Q') {
+        cel_signal(WindowActionSignal, .action = WINDOW_ACTION_CLOSE);
+    }
+}
+
+static void ApplyWindowAction(WindowState *win, int32_t action) {
+    cel_mutate(win) {
+        if (action == WINDOW_ACTION_TOGGLE_BADGE) {
+            this->showBadge = !this->showBadge;
+        } else if (action == WINDOW_ACTION_INCREMENT) {
+            this->counter += 1;
+        } else if (action == WINDOW_ACTION_DECREMENT) {
+            this->counter -= 1;
+        } else if (action == WINDOW_ACTION_CLOSE) {
+            this->isOpen = false;
+            Cel.Engine.requestQuit(NULL);
+        }
+    }
 }

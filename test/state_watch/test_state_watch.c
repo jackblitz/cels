@@ -1,13 +1,23 @@
-/** @file test_state_watch.c
- * @brief State watch ownership, failure and teardown checks active in Release.
+/**
+ * @file test_state_watch.c
+ * @brief Pointer-validated Cel.State.watch ownership, boundary, off-thread,
+ *        capacity, and unmount retirement regression checks (active in Release).
  */
-#include "cels/cels.h"
-#include "cli/test_cli.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
+#include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+#include <cels/cels.h>
+#include "cli/test_cli.h"
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
-        fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
+        fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #condition); \
         exit(EXIT_FAILURE); \
     } \
 } while (0)
@@ -15,152 +25,253 @@
 #ifdef cel_watch
 #error "The retired cel_watch spelling must not be exposed"
 #endif
+#ifdef cel_watch_state
+#error "The retired cel_watch_state spelling must not be exposed"
+#endif
 
-typedef struct WatchSettings { int value; } WatchSettings;
-static WatchSettings *s_state;
-static const WatchSettings *s_foreignState;
-static CelsSession *s_foreignSession;
-static int s_pointerEvaluations;
-static int s_compositions;
+CelData(WatchSettings,
+    (int32_t, value, 7)
+);
+
+static WatchSettings       *s_state              = NULL;
+static const WatchSettings *s_foreignState       = NULL;
+static CelSession          *s_foreignSessionPtr  = NULL;
+static int                  s_pointerEvaluations = 0;
+static int                  s_compositions       = 0;
 
 static const WatchSettings *StateArgument(void) {
     ++s_pointerEvaluations;
     return s_state;
 }
 
-CEL_Composition(WatchRoot, void *userData) {
-    (void)userData;
+CelComposition(ForeignOwnerRoot) {
+    s_foreignState = cel_state(WatchSettings, .value = 100);
+    CHECK(s_foreignState != NULL);
+}
+
+CelComposition(WatchRoot) {
     ++s_compositions;
-    s_state = cel_state(WatchSettings, ((WatchSettings){ .value = 7 }));
+    s_state = cel_state(WatchSettings);
     CHECK(s_state != NULL);
-    CHECK(Cel.State.Watch(StateArgument()) == s_state);
-    CHECK(Cel.State.Watch(s_state) == s_state);
 
-    /* Rejected pointers must not be dereferenced or gain subscriptions. */
-    const WatchSettings local = { .value = 7 };
-    CHECK(Cel.State.Watch(&local) == NULL);
-    CHECK(Cel.State.Watch(NULL) == NULL);
-    CHECK(Cel.State.Watch(s_foreignState) == NULL);
-    CHECK(CelsWatchStateInstance(s_foreignSession, s_foreignState) == NULL);
-    CHECK(Cel.State.Watch((const unsigned char *)s_state + 1) == NULL);
+    /* Single evaluation of watched pointer expression + idempotent duplicate watch */
+    CHECK(Cel.State.watch(StateArgument()) == s_state);
+    CHECK(Cel.State.watch(s_state) == s_state);
+    CHECK(CelsApiV1()->State.watch(s_state) == s_state);
 
-    CelsSession *session = CelsGetCurrentSession();
-    CelsStateCell *cell = NULL;
-    for (uint32_t i = 0; i < session->stateRegistry.cellCount; ++i) {
-        if (session->stateRegistry.cells[i].frontBuffer == s_state) {
-            cell = &session->stateRegistry.cells[i];
+    /* 1. NULL pointer returns NULL quietly without subscribing */
+    CelError.clear();
+    CHECK(Cel.State.watch(NULL) == NULL);
+
+    /* 2. Stack pointer rejected with CEL_ERR_INVALID_ARG (never dereferenced) */
+    {
+        const WatchSettings stackLocal = { 7 };
+        CelError.clear();
+        CHECK(Cel.State.watch(&stackLocal) == NULL);
+        CHECK(CelError.code() == CEL_ERR_INVALID_ARG);
+    }
+
+    /* 3. Heap pointer rejected with CEL_ERR_INVALID_ARG */
+    {
+        WatchSettings *heapPtr = (WatchSettings *)malloc(sizeof(WatchSettings));
+        CHECK(heapPtr != NULL);
+        heapPtr->value = 77;
+        CelError.clear();
+        CHECK(Cel.State.watch(heapPtr) == NULL);
+        CHECK(CelError.code() == CEL_ERR_INVALID_ARG);
+        free(heapPtr);
+    }
+
+    /* 4. Foreign-session pointer & interior pointer rejected */
+    CelError.clear();
+    CHECK(Cel.State.watch(s_foreignState) == NULL);
+    CHECK(CelError.code() == CEL_ERR_INVALID_ARG);
+
+    CelError.clear();
+    CHECK(CelStateWatchInstance(s_foreignSessionPtr, s_foreignState) == NULL);
+    CHECK(CelError.code() == CEL_ERR_STATE);
+
+    CelError.clear();
+    CHECK(Cel.State.watch((const uint8_t *)s_state + 1u) == NULL);
+    CHECK(CelError.code() == CEL_ERR_INVALID_ARG);
+
+    /* 5. Locate active cell and verify backBuffer pointer is rejected */
+    CelSession   *session = Cel.Session.current();
+    CelStateCell *cell    = NULL;
+    CHECK(session != NULL);
+    for (uint32_t i = 0u; i < session->stateCellCount; ++i) {
+        if (session->stateCells[i].frontBuffer == s_state) {
+            cell = &session->stateCells[i];
             break;
         }
     }
-    CHECK(cell != NULL && cell->watcherCount == 1);
-    CHECK(Cel.State.Watch(cell->backBuffer) == NULL);
+    CHECK(cell != NULL && cell->watcherCount == 1u);
 
-    /* Explicitly inject exhausted capacity, then verify no fabricated success. */
-    uint64_t savedKeys[CELS_MAX_WATCHERS];
-    memcpy(savedKeys, cell->watcherKeys, sizeof(savedKeys));
-    const uint16_t savedCount = cell->watcherCount;
-    memset(cell->watcherKeys, 0, sizeof(cell->watcherKeys));
-    cell->watcherCount = CELS_MAX_WATCHERS;
-    CHECK(Cel.State.Watch(s_state) == NULL);
-    CHECK(cell->watcherCount == CELS_MAX_WATCHERS);
-    memcpy(cell->watcherKeys, savedKeys, sizeof(savedKeys));
-    cell->watcherCount = savedCount;
-    CHECK(Cel.State.Watch(s_state) == s_state);
+    CelError.clear();
+    CHECK(Cel.State.watch(cell->backBuffer) == NULL);
+    CHECK(CelError.code() == CEL_ERR_INVALID_ARG);
 
-    /* Retired storage is rejected by registry membership, not header probing. */
+    /* 6. Exhausted CEL_MAX_WATCHERS capacity reports CEL_ERR_CAPACITY (zero fabricated success) */
+    {
+        uint64_t       savedKeys[CEL_MAX_WATCHERS];
+        const uint16_t savedCount = cell->watcherCount;
+        memcpy(savedKeys, cell->watcherKeys, sizeof(savedKeys));
+        memset(cell->watcherKeys, 0, sizeof(cell->watcherKeys));
+        cell->watcherCount = CEL_MAX_WATCHERS;
+
+        CelError.clear();
+        CHECK(Cel.State.watch(s_state) == NULL);
+        CHECK(CelError.code() == CEL_ERR_CAPACITY);
+        CHECK(cell->watcherCount == CEL_MAX_WATCHERS);
+
+        memcpy(cell->watcherKeys, savedKeys, sizeof(savedKeys));
+        cell->watcherCount = savedCount;
+        CHECK(Cel.State.watch(s_state) == s_state);
+    }
+
+    /* 7. Retired storage is rejected by registry membership, not header probing */
     cell->inUse = false;
-    CHECK(Cel.State.Watch(s_state) == NULL);
+    CelError.clear();
+    CHECK(Cel.State.watch(s_state) == NULL);
+    CHECK(CelError.code() == CEL_ERR_INVALID_ARG);
     cell->inUse = true;
 }
 
+#if defined(CELS_ENABLE_THREADS) && CELS_ENABLE_THREADS
+typedef struct OffThreadWatchProbeCtx {
+    CelSession          *ownerSession;
+    const WatchSettings *targetState;
+    bool                 ambientRejected;
+    bool                 explicitRejected;
+} OffThreadWatchProbeCtx;
+
+static void OffThreadWatchProbeFn(void *arg) {
+    OffThreadWatchProbeCtx *ctx = (OffThreadWatchProbeCtx *)arg;
+    CelError.clear();
+    const void *r1 = Cel.State.watch(ctx->targetState);
+    ctx->ambientRejected = (r1 == NULL && CelError.code() == CEL_ERR_STATE);
+
+    CelError.clear();
+    const void *r2 = CelStateWatchInstance(ctx->ownerSession, ctx->targetState);
+    ctx->explicitRejected = (r2 == NULL && CelError.code() == CEL_ERR_STATE);
+}
+#endif
+
 static void TestCheckedStateWatch(void) {
-    CelsSession *session = calloc(1, sizeof(*session));
-    s_foreignSession = calloc(1, sizeof(*s_foreignSession));
-    CHECK(session != NULL && s_foreignSession != NULL);
-    CelsSessionInit(s_foreignSession, NULL);
-    s_foreignState = CelsSessionRememberState(s_foreignSession, CEL_ID("foreign"),
-        sizeof(WatchSettings), &((WatchSettings){ .value = 100 }));
-    CHECK(s_foreignState != NULL);
-    CelsSessionInit(session, NULL);
+    /* Both sessions live directly on the C call stack (~5.6 KiB total, zero calloc) */
+    cel_auto CelSession session        = {0};
+    cel_auto CelSession foreignSession = {0};
+
+    CHECK(Cel.Session.create(&foreignSession, .profile = CEL_PROFILE_MICRO_16K) == CEL_OK);
+    CHECK(Cel.Session.attachRoot(&foreignSession, CEL_ID("ForeignRoot"), ForeignOwnerRoot, NULL) == CEL_OK);
+    CHECK(Cel.Session.step(&foreignSession, 16.0f) == CEL_OK);
+    CHECK(s_foreignState != NULL && s_foreignState->value == 100);
+    s_foreignSessionPtr = &foreignSession;
+
+    CHECK(Cel.Session.create(&session, .profile = CEL_PROFILE_TUI_256K) == CEL_OK);
     s_pointerEvaluations = 0;
-    s_compositions = 0;
-    cel_attach(session, WatchRoot);
-    CHECK(CelsSessionRecompose(session) == CELS_OK);
+    s_compositions       = 0;
+    CHECK(Cel.Session.attachRoot(&session, CEL_ID("WatchRoot"), WatchRoot, NULL) == CEL_OK);
+    CHECK(Cel.Session.step(&session, 16.0f) == CEL_OK);
     CHECK(s_pointerEvaluations == 1 && s_compositions == 1);
-    CHECK(s_state->value == 7);
-    CHECK(CelsWatchStateInstance(session, s_state) == NULL);
+    CHECK(s_state != NULL && s_state->value == 7);
+
+    /* Outside active composable render pass -> rejected with CEL_ERR_STATE */
+    CelError.clear();
+    CHECK(Cel.State.watch(s_state) == NULL);
+    CHECK(CelError.code() == CEL_ERR_STATE);
+    CelError.clear();
+    CHECK(CelStateWatchInstance(&session, s_state) == NULL);
+    CHECK(CelError.code() == CEL_ERR_STATE);
+
+#if defined(CELS_ENABLE_THREADS) && CELS_ENABLE_THREADS
+    {
+        OffThreadWatchProbeCtx probe = { &session, s_state, false, false };
+        CelThread              worker = { {0} };
+        CHECK(Cel.Thread.spawn(&worker, OffThreadWatchProbeFn, &probe) == CEL_OK);
+        Cel.Thread.join(&worker);
+        CHECK(probe.ambientRejected && probe.explicitRejected);
+    }
+#endif
 
     cel_mutate(s_state) {
         this->value = 9;
     }
-    CHECK(CelsSessionRecompose(session) == CELS_OK);
+    CHECK(Cel.Session.step(&session, 16.0f) == CEL_OK);
     CHECK(s_state->value == 9 && s_compositions == 2 && s_pointerEvaluations == 2);
-    CHECK(CelsSessionRecompose(session) == CELS_OK);
+
+    CHECK(Cel.Session.step(&session, 16.0f) == CEL_OK);
     CHECK(s_compositions == 2);
 
-    CelsSessionDestroy(session);
-    CelsSessionDestroy(s_foreignSession);
-    free(session);
-    free(s_foreignSession);
-    s_state = NULL;
-    s_foreignState = NULL;
-    s_foreignSession = NULL;
+    s_state             = NULL;
+    s_foreignState      = NULL;
+    s_foreignSessionPtr = NULL;
 }
 
-static bool s_childMounted;
-static bool s_checkRetired;
-static const WatchSettings *s_retiredState;
+static bool                 s_childMounted = true;
+static bool                 s_checkRetired = false;
+static const WatchSettings *s_retiredState = NULL;
 
-CEL_Composable(RetiringChild) {
-    s_retiredState = cel_state(WatchSettings, ((WatchSettings){ .value = 1 }));
-    CHECK(Cel.State.Watch(s_retiredState) == s_retiredState);
+CelComposable(RetiringChild) {
+    s_retiredState = cel_state(WatchSettings, .value = 1);
+    CHECK(Cel.State.watch(s_retiredState) == s_retiredState);
 }
 
-CEL_Composition(RetiringRoot, void *userData) {
-    (void)userData;
+CelComposition(RetiringRoot) {
     if (s_childMounted) {
-        RetiringChild();
+        cel_key(CEL_ID("RetiringChildBranch")) {
+            RetiringChild();
+        }
     } else if (s_checkRetired) {
-        CHECK(s_retiredState != NULL && Cel.State.Watch(s_retiredState) == NULL);
+        CelError.clear();
+        CHECK(s_retiredState != NULL && Cel.State.watch(s_retiredState) == NULL);
+        CHECK(CelError.code() == CEL_ERR_INVALID_ARG);
     }
 }
 
-/** @brief Checks a real subtree unmount retires subscriptions before later watches. */
 static void TestWatchAfterUnmount(void) {
-    CelsSession *session = calloc(1, sizeof(*session));
-    CHECK(session != NULL);
-    CelsSessionInit(session, NULL);
+    cel_auto CelSession session = {0};
+    CHECK(Cel.Session.create(&session, .profile = CEL_PROFILE_MICRO_16K) == CEL_OK);
+
     s_childMounted = true;
     s_checkRetired = false;
     s_retiredState = NULL;
-    cel_attach(session, RetiringRoot);
-    CHECK(CelsSessionRecompose(session) == CELS_OK);
+
+    const CelId rootKey = CEL_ID("RetiringRoot");
+    CHECK(Cel.Session.attachRoot(&session, rootKey, RetiringRoot, NULL) == CEL_OK);
+    CHECK(Cel.Session.step(&session, 16.0f) == CEL_OK);
     CHECK(s_retiredState != NULL);
 
     s_childMounted = false;
-    CelsSessionInvalidateKey(session, CEL_ID("RetiringRoot"));
-    CHECK(CelsSessionRecompose(session) == CELS_OK);
+    Cel.Session.invalidateKey(&session, rootKey);
+    CHECK(Cel.Session.step(&session, 16.0f) == CEL_OK);
+
     s_checkRetired = true;
-    CelsSessionInvalidateKey(session, CEL_ID("RetiringRoot"));
-    CHECK(CelsSessionRecompose(session) == CELS_OK);
-    for (uint32_t i = 0; i < session->stateRegistry.cellCount; ++i) {
-        if (session->stateRegistry.cells[i].frontBuffer == s_retiredState) {
-            CHECK(!session->stateRegistry.cells[i].inUse);
-            CHECK(session->stateRegistry.cells[i].watcherCount == 0);
+    Cel.Session.invalidateKey(&session, rootKey);
+    CHECK(Cel.Session.step(&session, 16.0f) == CEL_OK);
+
+    for (uint32_t i = 0u; i < session.stateCellCount; ++i) {
+        if (session.stateCells[i].frontBuffer == s_retiredState) {
+            CHECK(!session.stateCells[i].inUse);
+            CHECK(session.stateCells[i].watcherCount == 0u);
         }
     }
-    CelsSessionDestroy(session);
-    free(session);
     s_retiredState = NULL;
 }
 
 int main(void) {
     CHECK(Cel.abiVersion == 1u && Cel.structSize == sizeof(CelsApi));
     CHECK(CelsApiV1() == CelsApiV1());
-    CHECK(strcmp(CelsGetVersionString(), "0.5.0") == 0);
+    CHECK(CelApiV1() == CelsApiV1());
+    CHECK(strcmp(CelsGetVersionString(), "1.0.0") == 0);
+    CHECK(CelsGetVersionCode() == 0x01000000u);
+
     TestCheckedStateWatch();
     TestWatchAfterUnmount();
-    puts("Checked pointer state watching passed.");
-    /* Reuse the existing hoisting, subtree teardown and reordering regressions. */
-    return TestCliRunSuite(GetStateLifetimeTestSuite(), 0, NULL);
+    puts("Checked pointer Cel.State.watch safety suite passed.");
+
+    if (TestCliRunSuite(GetStateLifetimeTestSuite(), 0, NULL) != 0) {
+        return 1;
+    }
+    return TestCliRunSuite(GetStateHoistingTestSuite(), 0, NULL);
 }

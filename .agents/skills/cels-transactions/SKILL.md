@@ -1,236 +1,164 @@
 ---
 name: cels-transactions
-description: Provide technical guidance on CELS transaction batch staging, lock-free double-buffering, and external backend bridging. Use when staging mutations during recomposition, integrating external ECS (Flecs) or render backends (Vulkan), passing cross-thread command buffers, or configuring post-recomposition frame commit hooks.
+description: Provide technical guidance on CELS 1.0 lock-free double-buffered CelTransactionBatch staging, declarative cel_has component reconciliation, cel_stage_* directives, and atomic or cross-thread backend commit pipelines.
 license: Apache-2.0
-compatibility: ANSI C99, CMake 3.20+, GCC/Clang/MSVC
+compatibility: ISO C99 (-std=c99), CMake 3.20+, GCC/Clang (including clang-cl)
 metadata:
   author: CELS Authors
-  version: "0.3.0"
-  last-updated: '2026-09-30'
+  version: "1.0.0"
+  last-updated: '2026-12-08'
   category: transactions-and-staging
   keywords:
     - transactions
-    - staging
-    - commit-hooks
-    - command-buffers
-    - lock-free
+    - CelTransactionBatch
+    - cel_has
+    - cel_stage_set
+    - cel_stage_remove
+    - cel_stage_delete
+    - cel_stage_custom
     - double-buffering
-    - ECS
-    - Flecs
-    - Vulkan
-    - cross-thread
+    - backend-bridge
     - C99
 ---
 
-# CELS Transactions & Cross-Thread Staging Guide
+# CELS 1.0 Transactions & Backend Staging Guide
 
-CELS provides a lock-free, zero-allocation staging pipeline for external mutations (ECS systems, GPU command buffers, audio queues, physics impulses). This allows composables and tasks to stage changes during recomposition without lock contention or cache churn.
-
----
-
-## 1. Core Mental Model: Staging vs. Committing
-
-- **Recomposition Walk**: Single-threaded and fast. Composables declare what components or commands should exist using `cel_stage_set`, `cel_stage_remove`, and `cel_stage_delete`. Operations are appended into the active `CelsTransactionBatch`.
-- **Pipeline Boundary**: At the end of recomposition (or during dedicated engine phases), the batch is committed atomically to the external backend via `CelsSessionCommitTransactions` or swapped locklessly to worker threads via `CelsSessionSwapTransactionBatches`.
+CELS 1.0 includes a **zero-allocation, double-buffered transaction staging pipeline (`CelTransactionBatch`)** so declarative trees can drive external renderers, terminal buffers, ECS worlds, or audio queues without taking locks or mutating external backends mid-recomposition.
 
 ```
-[ Composable Tree ]
+[ CelComposition / CelComposable / CelTask ]
        │
-       ├── cel_stage_set(it, Position, { .x = 10, .y = 20 })
-       ├── cel_stage_remove(it, RigidBody)
-       └── cel_stage_delete(it)
+       ├── cel_has(Transform2D, .x = 12.0f, .y = 8.0f)   (Declarative diff on group exit)
+       ├── cel_stage_set(entityId, Health, .hp = 100)    (Explicit CEL_OP_SET)
+       ├── cel_stage_remove(entityId, ShieldTag)         (Explicit CEL_OP_REMOVE)
+       └── cel_stage_delete(entityId)                    (Explicit CEL_OP_DELETE)
        │
        ▼
-[ CelsTransactionBatch (Linear Buffer) ]
+[ session->transactionBatches[activeBatchIndex] ]        (Contiguous ops[] + data[] arena)
        │
-       ▼ (Recomposition converges)
-       │
-[ Commit Handler (Atomic Sync Point) ]
+       ├── Single-Thread Host: Cel.Session.commitTransactions(&session, handler, ctx)
+       └── Cross-Thread Worker: Cel.Session.swapTransactionBatches(&session)
+                                 └─► Cel.Session.readyBatch(&session)
+                                 └─► Cel.Session.clearReadyBatch(&session)
 ```
 
 ---
 
-## 2. Core Staging Macros
+## 1. Declarative Component Reconciliation (`cel_has`)
 
-Include `<cels/transaction.h>` (or `<cels/cels.h>`).
+Declare component payloads with `CelData`. Inside any active composable group, `cel_has(Type[, .field = val, ...])` declares that the current group owns component `Type` for this evaluation pass:
 
-### `cel_stage_set(targetId, Type, { ... })`
-Stages a component addition or value update on `targetId`:
+- When first declared (or when its bytes change), CELS stages **`CEL_OP_SET`** into the active `CelTransactionBatch`.
+- If a subsequent recomposition of that group **omits** `cel_has(Type, ...)`, `CelSessionExitGroup` automatically detects the missing component and stages **`CEL_OP_REMOVE`**!
+- When the group itself unmounts, cleanup hooks stage **`CEL_OP_DELETE`**.
+
 ```c
-cel_stage_set(it, Position, { .x = 100.0f, .y = 0.0f, .z = 50.0f });
-cel_stage_set(it, Health,   { .hp = 100, .maxHp = 100 });
-```
+#include <cels/cels.h>
 
-### `cel_stage_remove(targetId, Type)`
-Stages the removal of a component/tag from `targetId`:
-```c
-cel_stage_remove(it, RigidBody);
-```
+CelData(BadgeStyle,
+    (uint32_t, colorHex, 0x3B82F6u),
+    (bool,     pulsing,  false)
+);
+CelData(PinnedTag);
 
-### `cel_stage_delete(targetId)`
-Stages the destruction/deletion of a target entity or native resource:
-```c
-cel_stage_delete(it);
-```
+CelComposable(AlertNode, bool, isPinned, uint32_t, color) {
+    cel_has(BadgeStyle, .colorHex = color, .pulsing = true);
 
-### `cel_stage_custom(opCode, targetId, Type, { ... })`
-Stages an application-defined opcode transaction with typed payload:
-```c
-#define CMD_PLAY_AUDIO (CELS_OP_CUSTOM + 1)
-cel_stage_custom(CMD_PLAY_AUDIO, channelId, AudioCue, { .clipId = 42, .gain = 1.0f });
+    if (isPinned) {
+        /* Automatically stages CEL_OP_SET when true, and CEL_OP_REMOVE when flipped false! */
+        cel_has(PinnedTag);
+    }
+}
 ```
 
 ---
 
-## 3. Session User Data & Ambient Context
+## 2. Explicit Transaction Staging Macros (`cel_stage_*`)
 
-Store the engine context (e.g. `ecs_world_t*`, `Renderer*`) directly on the session:
+When targeting an explicit external `uint64_t targetId` (such as an entity handle, draw-list slot, or audio channel) from a `CelComposable`, `onAttach`/`onDetach` clause, or `CelTask`:
+
+| Directive | Staged `CelOpCode` | Usage |
+| :--- | :---: | :--- |
+| `cel_stage_set(targetId, Type[, .f = v, ...])` | `CEL_OP_SET` | Copies `CelInit(Type, ...)` payload into the active batch linear arena. |
+| `cel_stage_remove(targetId, Type)` | `CEL_OP_REMOVE` | Stages removal of `CEL_TYPE_ID(Type)` from `targetId`. |
+| `cel_stage_delete(targetId)` | `CEL_OP_DELETE` | Stages destruction of `targetId` (ideal inside `onDetach`). |
+| `cel_stage_custom(opCode, targetId, Type[, ...])` | `opCode` (`>= CEL_OP_CUSTOM`) | Stages a domain-defined command opcode + typed payload. |
 
 ```c
-/* Host Setup */
-CelsSessionSetUserData(session, engineWorld);
+#define CMD_PLAY_SFX (CEL_OP_CUSTOM + 1u)
 
-/* Inside any Composable or Task */
-EngineWorld *world = cel_user_data(EngineWorld);
+CelData(Position2D, (float, x, 0.0f), (float, y, 0.0f));
+CelData(SfxCommand, (uint32_t, clipId, 0u), (float, gain, 1.0f));
+
+CelComposable(EnemyActor, uint64_t, actorId, float, x, float, y) {
+    onAttach {
+        (void)cel_stage_custom(CMD_PLAY_SFX, actorId, SfxCommand, .clipId = 7u, .gain = 0.8f);
+    }
+    onDetach {
+        (void)cel_stage_delete(actorId);
+    }
+
+    (void)cel_stage_set(actorId, Position2D, .x = x, .y = y);
+}
 ```
 
 ---
 
-## 4. Post-Recomposition Commit Hook
+## 3. Committing & Draining Transaction Batches
 
-To automatically commit transactions whenever `CelsSessionRecompose` finishes its frame without host loop boilerplate:
+### Pattern A: Single-Thread Atomic Commit (`commitTransactions`)
+
+After `Cel.Session.step(&session, dtMs)` converges, drain all staged operations in exact tree-walk order via a `CelTransactionHandler`:
 
 ```c
-static void BackendCommitHandler(CelsOpCode opCode,
-                                 uint64_t targetId,
-                                 uint64_t typeKey,
-                                 const void *data,
-                                 size_t size,
-                                 void *userData)
+static void ApplyBackendOp(
+    CelOpCode   opCode,
+    uint64_t    targetId,
+    uint64_t    typeKey,
+    const void *data,
+    size_t      size,
+    void       *userData)
 {
     BackendWorld *world = (BackendWorld *)userData;
-    /* Dispatch opCode: SET, REMOVE, DELETE, or CUSTOM */
-}
-
-static void OnFrameComplete(CelsSession *session, void *userData)
-{
-    CelsSessionCommitTransactions(session, BackendCommitHandler, userData);
-}
-
-/* Register once on session */
-CelsSessionSetPostRecomposeHook(session, OnFrameComplete, backendWorld);
-```
-
----
-
-## 5. Lockless Cross-Thread Handoff (Double-Buffering)
-
-To pass staged commands across threads (e.g. main thread UI -> render/physics worker thread) without locks:
-
-1. **Main Thread**: Call `CelsSessionSwapTransactionBatches(session)` at frame end.
-2. **Worker Thread**: Read and process `CelsSessionGetReadyBatch(session)`.
-3. **Worker Thread**: Call `CelsSessionClearReadyBatch(session)` once drained.
-
----
-
-## 6. Slot Memory Unmount Cleanups
-
-To trigger cleanup when a composable leaves the tree, use `cel_remember` with an optional 3rd argument for the destructor callback:
-
-```c
-static void OnResourceUnmount(void *ptr, CelsSession *session CELS_UNUSED) {
-    uint64_t *resId = (uint64_t *)ptr;
-    cel_stage_delete(*resId);
-}
-
-/* With unmount cleanup: */
-uint64_t *res = cel_remember(uint64_t, initialId, OnResourceUnmount);
-
-/* Without unmount cleanup (omit or pass NULL): */
-int *counter = cel_remember(int, 0);
-int *counter_explicit = cel_remember(int, 0, NULL);
-```
-
----
-
-## 7. Staging Transactions from `CEL_Lifecycle`
-
-Transactions can also be staged directly inside `CEL_Lifecycle` blocks:
-- **`mount`**: Stage initial component sets or resource additions (`cel_stage_set`).
-- **`unmount`**: Stage resource deletions (`cel_stage_delete`) or component removals (`cel_stage_remove`).
-
-```c
-CEL_Lifecycle(EntityTransactionLifecycle, uint64_t, entityId) {
-    mount {
-        /* Add/set operations staged on initial mount */
-        cel_stage_set(entityId, Position, { .x = 100.0f, .y = 200.0f, .z = 0.0f });
-        cel_stage_set(entityId, Health,   { .hp = 100, .maxHp = 100 });
-    }
-    unmount {
-        /* Delete operation staged when omitted from the tree */
-        cel_stage_delete(entityId);
+    switch (opCode) {
+        case CEL_OP_SET:    BackendSetComponent(world, targetId, typeKey, data, size); break;
+        case CEL_OP_REMOVE: BackendRemoveComponent(world, targetId, typeKey);          break;
+        case CEL_OP_DELETE: BackendDeleteEntity(world, targetId);                      break;
+        default:            BackendCustomCommand(world, opCode, targetId, data, size); break;
     }
 }
 
-CEL_Composable(EnemyNode, uint64_t, entityId) {
-    cel_lifecycle(EntityTransactionLifecycle, entityId);
+void StepAndCommitFrame(CelSession *session, BackendWorld *world, float dtMs) {
+    if (Cel.Session.step(session, dtMs) == CEL_OK) {
+        (void)Cel.Session.commitTransactions(session, ApplyBackendOp, world);
+    }
+}
+```
+
+### Pattern B: Lock-Free Cross-Thread Double-Buffering (`swapTransactionBatches`)
+
+Each `CelSession` pre-carves **two** `CelTransactionBatch` buffers (`transactionBatches[2]`) inside its `CelMem` arena. While the session thread writes into `activeBatchIndex`, a render or simulation worker thread can consume `1 - activeBatchIndex` without lock contention:
+
+```c
+/* 1. Session thread at frame boundary: */
+Cel.Session.swapTransactionBatches(&session);
+
+/* 2. Worker / render thread consumes the swapped ready batch: */
+const CelTransactionBatch *ready = Cel.Session.readyBatch(&session);
+if (ready != NULL) {
+    for (uint32_t i = 0u; i < ready->opCount; ++i) {
+        const CelTransactionOp *op = &ready->ops[i];
+        const void *payload = (op->size > 0u) ? (ready->data + op->dataOffset) : NULL;
+        ApplyBackendOp((CelOpCode)op->opCode, op->targetId, op->typeKey, payload, op->size, world);
+    }
+    Cel.Session.clearReadyBatch(&session);
 }
 ```
 
 ---
 
-## 8. Core Patterns & Anti-Patterns (Best for LLMs)
+## 4. Invariants & Anti-Patterns
 
-### Pattern 1: Staging vs. Direct Mutation of External Systems
-
-```c
-// WRONG: Directly modifying external engine systems during recomposition walk
-CEL_Composable(PlayerEntity, uint64_t, entityId) {
-    ecs_world_t *world = GetExternalEcsWorld();
-    ecs_set(world, entityId, Position, { 10.0f, 20.0f, 0.0f }); // Bad! Lock contention, cache churn, non-atomic!
-}
-
-// CORRECT: Stage mutations to the linear transaction buffer
-CEL_Composable(PlayerEntity, uint64_t, entityId) {
-    cel_stage_set(entityId, Position, { .x = 10.0f, .y = 20.0f, .z = 0.0f }); // Lock-free, zero-allocation
-}
-```
-
-### Pattern 2: Atomic Dispatch at Pipeline Boundary
-
-```c
-// WRONG: Manually committing transactions inside individual composables
-CEL_Composable(PlayerEntity, uint64_t, entityId) {
-    cel_stage_set(entityId, Position, { 10.0f, 20.0f, 0.0f });
-    CelsSessionCommitTransactions(session, Dispatcher, NULL); // Bad! Breaks batching & partial state corruption!
-}
-
-// CORRECT: Commit atomically after recomposition via post-recompose hook
-static void OnFrameComplete(CelsSession *session, void *userData) {
-    // Drains the entire frame's staged operations in a single atomic batch
-    CelsSessionCommitTransactions(session, BackendCommitHandler, userData);
-}
-
-CelsSessionSetPostRecomposeHook(session, OnFrameComplete, backendWorld);
-```
-
-### Pattern 3: Lock-Free Worker Thread Handoff
-
-```c
-// WRONG: Sharing the active transaction batch across threads while recomposition writes to it
-void RenderThread(CelsSession *session) {
-    // Race condition! session->activeBatch is concurrently being written by the UI thread!
-    ProcessBatch(session->activeBatch);
-}
-
-// CORRECT: Double-buffer swap at frame boundary
-// Main Thread:
-CelsSessionSwapTransactionBatches(session);
-
-// Worker / Render Thread:
-CelsTransactionBatch *batch = CelsSessionGetReadyBatch(session);
-if (batch) {
-    ProcessBatch(batch);
-    CelsSessionClearReadyBatch(session);
-}
-```
+1. **Never Mutate External Worlds Directly Mid-Walk**: Calling external renderer or ECS mutation APIs directly inside a `CelComposable` body causes partial-frame state if a later sibling triggers a multi-pass `cel_signal` convergence retry. Stage operations into `CelTransactionBatch` and commit once after `step` converges.
+2. **Never Commit Inside a Composable Body**: Only the host loop (or a registered post-step callback) calls `Cel.Session.commitTransactions` or `Cel.Session.swapTransactionBatches`.
+3. **Pass Host Subsystems via `CelProvider` or Session `userData`**: Use `CelProvider` / `cel_context(T)` for typed subtree configuration and `Cel.Session.setUserData(&session, world)` for host commit callbacks.

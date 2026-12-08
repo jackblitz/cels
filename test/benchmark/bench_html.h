@@ -1,15 +1,16 @@
-#pragma once
+#ifndef CELS_BENCH_HTML_H
+#define CELS_BENCH_HTML_H
 
 /**
  * @file bench_html.h
- * @brief Zero-dependency, self-contained HTML report generator for CELS benchmarks.
+ * @brief Zero-dependency, self-contained HTML report generator for CELS 1.0 benchmarks.
  * Includes interactive version comparison dropdown, live delta recalculation,
  * dual-bar canvas charts, and historical archive inspection.
  */
 
 #include "bench_json.h"
 #include "bench_timer.h"
-#include "cels/runtime/version.h"
+#include <cels/version.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -470,3 +471,5 @@ static inline void BenchGenerateHtmlReport(const BenchmarkResult *results,
     fprintf(f, "</div>\n</body>\n</html>\n");
     fclose(f);
 }
+
+#endif /* CELS_BENCH_HTML_H */

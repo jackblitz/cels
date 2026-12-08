@@ -1,186 +1,136 @@
-# Resource Lifecycles (`CEL_Lifecycle`)
+# 04. Resource Lifecycles (`onAttach`, `onDetach` & `CelLifecycle`)
 
-In declarative UI and game programming, managing **native resources** (such as GPU textures, shaders, audio voices, network sockets, and file descriptors) is often error-prone. Manual allocation and deallocation quickly lead to memory leaks or use-after-free bugs when views are toggled or unmounted.
+Managing native resources—GPU buffers, audio voices, file descriptors, sockets, or registered external handles—inside conditional UIs is notoriously bug-prone when acquisition and teardown are scattered across manual callbacks.
 
-CELS solves this with **pure topological lifecycle tracking**: when a composable enters the active tree, it **mounts**; when it is skipped or excluded, it **unmounts**. The `CEL_Lifecycle` macro guarantees that acquisition and release are perfectly paired.
+CELS 1.0 binds resource lifetimes directly to **slot-table topology**: when a composable enters the active tree, its attach hook runs once; when its branch is pruned or the session drops, its detach hooks execute in **strict reverse (LIFO) order**.
 
 ---
 
-## 1. The Mount & Unmount Mental Model
+## 1. The Four Zone-4 Lifecycle Clauses
 
-Every composable has a lifecycle governed by its presence in the composition hierarchy:
+Inside any `CelComposable`, `CelComposition`, or `CelLifecycle` body, four scoped Zone-4 clauses are available:
 
-```
-Frame 1: if (isActive) Widget();  ──► MOUNT
-                                      ├── Resource acquired (GPU texture, socket)
-                                      └── Unmount destructor registered
-
-Frame 2..N: Widget() still called  ──► STEADY STATE
-                                      └── Pointer updated; no re-allocation
-
-Frame N+1: isActive is false      ──► UNMOUNT
-                                      ├── Gap buffer detects omitted group
-                                      └── Destructors execute in REVERSE order!
-```
+| Clause | Execution Phase | Frequency & Ordering |
+| :--- | :--- | :--- |
+| **`onAttach { ... }`** | Initial group mount (`CEL_LIFECYCLE_ATTACH`) | Runs **once** when the group first enters the slot table (top-down). |
+| **`onEnter { ... }`** | Every active body evaluation (`CEL_LIFECYCLE_ENTER`) | Runs on initial mount **and** on every subsequent dirty re-evaluation. |
+| **`onExit(childCount) { ... }`** | Group exit (`CEL_LIFECYCLE_EXIT`) | Runs immediately after children finish evaluating; binds `uint32_t childCount` to the direct child group count. |
+| **`onDetach { ... }`** | Group prune or session drop (`CEL_LIFECYCLE_DETACH`) | Runs **once** on unmount in **strict LIFO order** (children before parents). |
 
 > [!NOTE]
-> Lifecycles in CELS are **structural, not visual**. A component unmounts whenever the CELS slot table detects that its composable function was not invoked during the current recomposition pass.
+> Because CELS uses camelCase `onAttach`, `onEnter`, `onExit(n)`, and `onDetach` (validated at runtime against the active lifecycle context), including `<stdlib.h>` and calling `exit(0)` in the same translation unit never collides with preprocessor macros.
 
 ---
 
-## 2. Declaring a Lifecycle (`CEL_Lifecycle`)
+## 2. Inline Lifecycle Clauses Inside `CelComposable`
 
-Declare a lifecycle controller at file scope using `CEL_Lifecycle`. Inside, define two blocks:
-- `mount`: Runs exactly once when the composable is first entered.
-- `unmount`: Runs when the composable is excluded or the session is destroyed.
+For component-specific setup and cleanup, write `onAttach` and `onDetach` directly inside the `CelComposable` body:
 
 ```c
-#include "cels.h"
+#include <cels/cels.h>
 #include <stdio.h>
 
-typedef struct AudioVoice {
-    int voiceId;
-    const char *soundFile;
-} AudioVoice;
+CelData(BadgeMountedSignal,
+    (uint32_t, badgeId, 101u)
+);
 
-CEL_Lifecycle(AudioVoiceLifecycle, AudioVoice *voice) {
-    mount {
-        printf("  [Audio] Acquired audio voice #%d for %s\n",
-               voice->voiceId, voice->soundFile);
+CelComposable(ConnectionBadge, CelStr, endpoint) {
+    onAttach {
+        printf("[Attach] Mounted badge for %.*s\n", CEL_STR_FMT(endpoint));
+        cel_signal(BadgeMountedSignal, .badgeId = 101u);
     }
-    unmount {
-        printf("  [Audio] Released audio voice #%d\n", voice->voiceId);
+
+    onExit(directChildren) {
+        (void)directChildren;
     }
+
+    onDetach {
+        printf("[Detach] Unmounted badge for %.*s\n", CEL_STR_FMT(endpoint));
+    }
+
+    printf("Status: ONLINE (%.*s)\n", CEL_STR_FMT(endpoint));
 }
 ```
 
+ Notice that `CelComposable` preserves its memoized arguments (`endpoint`) in its pinned slot, so `endpoint` remains valid and accessible when `onExit` and `onDetach` execute on unmount!
+
 ---
 
-## 3. Attaching to a Composable (`cel_lifecycle`)
+## 3. Reusable Lifecycle Controllers (`CelLifecycle` & `cel_lifecycle`)
 
-Attach the lifecycle inside any composable using `cel_lifecycle(LifecycleName, resourcePointer)`:
+When multiple composables share the same resource management contract (for example, acquiring and releasing an audio voice or GPU buffer handle), extract a reusable `CelLifecycle` controller and bind it with `cel_lifecycle`:
 
 ```c
-CEL_Composable(SoundEmitter, const char*, soundFile) {
-    /* Remember the resource handle across frames in the slot table */
-    AudioVoice *voice = cel_remember(AudioVoice, ((AudioVoice){
-        .voiceId = 101,
-        .soundFile = soundFile
-    }));
+typedef struct AudioVoiceHandle {
+    uint32_t voiceId;
+    CelStr   clipName;
+} AudioVoiceHandle;
 
-    /* Bind lifecycle controller to this composable node */
-    cel_lifecycle(AudioVoiceLifecycle, voice);
+CelLifecycle(AudioVoiceLifecycle, AudioVoiceHandle, voice) {
+    onAttach {
+        printf("[Audio] Acquire voice #%u (%.*s)\n",
+               voice.voiceId, CEL_STR_FMT(voice.clipName));
+    }
+    onDetach {
+        printf("[Audio] Release voice #%u\n", voice.voiceId);
+    }
+}
 
-    printf("  [SoundEmitter] Playing: %s\n", voice->soundFile);
+CelComposable(AmbientEmitter, uint32_t, voiceId, CelStr, clipName) {
+    const AudioVoiceHandle handle = { .voiceId = voiceId, .clipName = clipName };
+    cel_lifecycle(AudioVoiceLifecycle, handle);
 }
 ```
 
-Now let's see how conditional rendering manages this lifecycle automatically:
+When mounted conditionally inside a keyed branch:
 
 ```c
-CEL_Composable(WorldAudioView, bool, soundEnabled) {
-    if (soundEnabled) {
-        SoundEmitter("ambient_wind.wav");
+CelComposable(ZoneAudioController, bool, windEnabled) {
+    if (windEnabled) {
+        cel_key(CEL_ID("Audio_WindEmitter")) {
+            AmbientEmitter(7u, CelStr("wind_loop.ogg"));
+        }
     }
 }
 ```
 
-1. **When `soundEnabled` transitions from `false` to `true`**:
-   - `SoundEmitter` executes for the first time.
-   - Slot memory is allocated for `AudioVoice`.
-   - The `mount` block runs immediately.
-2. **While `soundEnabled` remains `true`**:
-   - `SoundEmitter` runs each recomposition; `mount` does **not** re-run.
-3. **When `soundEnabled` transitions to `false`**:
-   - `SoundEmitter` is skipped.
-   - CELS detects the omitted node and executes the `unmount` block immediately.
+1. `windEnabled == true` (first pass): `AmbientEmitter` mounts and `onAttach` acquires voice `#7`.
+2. `windEnabled == true` (steady state): `AmbientEmitter` skips in $O(1)$; `onAttach` does **not** re-run.
+3. `windEnabled == false`: `CelPruneSubtree` prunes `Audio_WindEmitter` and immediately invokes `onDetach` to release voice `#7`.
 
 ---
 
-## 4. Real-World Example: Status Badge from `examples/window/`
+## 4. Strict Reverse-Order (LIFO) Destruction Guarantee
 
-In [`examples/window/app/composition/status_badge.h`](file:///D:/cels-workspace/library/cels/examples/window/app/composition/status_badge.h), a status badge demonstrates this exact decoupled lifecycle:
+Whenever a subtree or multiple hooks within the same composable unmount, CELS fires `onDetach` callbacks in **strict Last-In, First-Out (LIFO) order**:
 
 ```c
-typedef struct BadgeData {
-    const char *label;
-} BadgeData;
-
-CEL_Lifecycle(StatusBadgeLifecycle, BadgeData *badge) {
-    mount {
-        printf("    [BadgeLifecycle] MOUNT: Status badge mounted ('%s')\n",
-               badge->label);
-    }
-    unmount {
-        printf("    [BadgeLifecycle] UNMOUNT: Status badge unmounted\n");
-    }
-}
-
-CEL_Composable(StatusBadge) {
-    BadgeData *badge = cel_remember(BadgeData, { .label = "Connected / Active" });
-    cel_lifecycle(StatusBadgeLifecycle, badge);
-    printf("    [Badge] Status: %s\n", badge->label);
+CelComposable(GpuPreviewSurface, uint32_t, texId, uint32_t, pipelineId) {
+    cel_lifecycle(GpuTextureLifecycle,  texId);      /* Mounted 1st -> Detached 2nd */
+    cel_lifecycle(GpuPipelineLifecycle, pipelineId); /* Mounted 2nd -> Detached 1st */
 }
 ```
 
-When you toggle the badge in the host (by pressing `B`), the badge cleanly mounts and unmounts, while the parent window and root composition stay alive!
+Likewise, if `ParentPanel` mounts `ChildCanvas`, pruning `ParentPanel` always detaches `ChildCanvas` **before** `ParentPanel`—guaranteeing dependent child resources never outlive their parent context.
 
 ---
 
-## 5. Reverse Order Destruction Guarantee
+## 5. Non-Destructive Refresh via `Cel.Session.invalidateAll`
 
-When a parent composable containing multiple children is unmounted, CELS tears down resources in **strict reverse order of mounting** (LIFO: Last In, First Out).
-
-Consider a GPU rendering component:
-```c
-CEL_Composable(RenderCanvas) {
-    /* 1. Allocate Texture */
-    cel_lifecycle(TextureLifecycle, texHandle);
-
-    /* 2. Allocate Shader Pipeline depending on Texture */
-    cel_lifecycle(PipelineLifecycle, pipelineHandle);
-}
-```
-
-On unmount:
-1. `PipelineLifecycle` unmounts **first**.
-2. `TextureLifecycle` unmounts **second**.
-
-This guarantees that dependent resources are never torn down before the things that depend on them!
+When an external engine host reloads code or switches global resources in place, calling `Cel.Session.invalidateAll(&session)` marks every mounted group dirty **without** setting `CEL_GROUP_FLAG_FRESH_MOUNT`:
+- `onAttach` does **not** re-run (existing state and resources stay alive).
+- `CelSessionBindLifecycle` refreshes `onExit` and `onDetach` function pointers to the latest code addresses during the next `Cel.Session.step`.
 
 ---
 
-## 6. Hot-Reload Safety (`CelsSessionUpdateLifecycle`)
+## 6. Best Practices & Pitfalls
 
-In languages like C, hot-reloading code DLLs is notoriously hazardous for lifecycles: if a DLL is unloaded and reloaded at a new base address, existing function pointers to destructors will crash with access violations.
-
-CELS completely solves this:
-- During DLL reload, CELS invokes `CelsSessionUpdateLifecycle`.
-- It rewrites existing lifecycle destructor pointers to the newly reloaded function addresses in the newly loaded library.
-- When an unmount later triggers, CELS safely jumps into the updated code!
-
----
-
-## 7. Best Practices & Pitfalls
-
-### Do This
-- **Pair Acquisition and Release in One Place**: Always put acquisition in `mount` and cleanup in `unmount`. This guarantees leak-free behavior.
-- **Use `cel_remember` for Resource Handles**: Store the native handle (ID, pointer, descriptor) in a slot using `cel_remember` so it survives across recomposition ticks until unmount.
-- **Use Parameterized Lifecycles**: Pass the resource pointer as an argument to `cel_lifecycle(MyLifecycle, handle)` rather than reading from global variables.
-
-### Don't Do That
-- ❌ **Don't Allocate in the Composable Body without a Lifecycle**:
-  ```c
-  /* LEAK HAZARD: Allocates every frame or leaks on unmount! */
-  CEL_Composable(BadWidget) {
-      FILE *f = fopen("log.txt", "w"); // Who closes this when unmounted?
-  }
-  ```
-- ❌ **Don't Call `unmount` Code Manually**: Let CELS drive the unmount phase through topological reconciliation.
+- **Always Pair Acquisition & Teardown**: Never open an OS file, socket, or external handle in a composable body without releasing it in `onDetach` (or `cel_remember(..., onDestroy)`).
+- **Keep Destructors `NULL`- and Zero-Safe**: Handle `{0}` / `0u` uninitialized handles as safe no-ops inside `onDetach` so partial initialization paths clean up safely.
+- **Wrap Conditional Lifecycle Subtrees in `cel_key`**: Always enclose conditional child subtrees in `cel_key(CEL_ID(...))` so structural pruning triggers `onDetach` deterministically.
 
 ---
 
 ## Next Steps
 
-Now that you can safely manage native resources:
-- Explore [05. Asynchronous Tasks & Coroutines](05-tasks-and-coroutines.md) for multi-frame procedural logic and non-blocking timers.
+- Continue to [05. Tasks & Cooperative Coroutines](05-tasks-and-coroutines.md) to write multi-step asynchronous workflows with `CelTask`, `cel_wait`, and `cel_await`.

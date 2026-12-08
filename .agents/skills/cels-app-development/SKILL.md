@@ -1,350 +1,246 @@
 ---
 name: cels-app-development
-description: Provide technical guidance for CELS application and host development. Use when creating new CELS applications, configuring host executables and application modules, managing CMake build targets, configuring CLion run configurations, or implementing hot-reloadable workflows.
+description: Provide technical guidance for CELS 1.0 application and library integration. Use when creating CELS C99 applications, linking Cel::Cels in CMake, using C99 ergonomics (CelData, CelArena, CelString, CelSlotPool, CelError), configuring freestanding builds, or writing C++20 private SDK bridges with <cels/cels.hpp>.
 license: Apache-2.0
-compatibility: ANSI C99, CMake 3.20+, GCC/Clang/MSVC
+compatibility: ISO C99 (-std=c99), CMake 3.20+, GCC/Clang (including clang-cl)
 metadata:
   author: CELS Authors
-  version: "0.4.0"
-  last-updated: '2026-09-30'
+  version: "1.0.0"
+  last-updated: '2026-12-08'
   category: application-development
   keywords:
     - application
-    - host
-    - hot-reload
     - cmake
-    - cels_add_application
-    - engine
-    - two-targets
-    - cel_host
-    - cel_dll
-    - CLion
+    - Cel::Cels
+    - CelData
+    - CelArena
+    - CelString
+    - CelError
+    - CelSession
+    - CelEngine
     - C99
+    - C++20
 ---
 
-# CELS Application & Host Development Guide
+# CELS 1.0 Application & C99 Ergonomics Guide
 
-CELS cleanly separates the **Host** (the native runtime harness and loop) from the **Application** (the declarative reactive UI/logic). This enables live hot-reloading during development while compiling to a zero-overhead monolithic binary in release mode.
-
----
-
-## 1. Division of Responsibilities
-
-```
-+--------------------------------------------------------------------+
-|  HOST (cel_host)                                                   |
-|  - Platform entry point (main / WinMain)                           |
-|  - Manages OS windowing / input polling / event loop               |
-|  - Owns CelsEngine and ticks it                                    |
-|  - Checks for DLL reloads (CelsAppRuntimeCheck)                    |
-+---------------------------------+----------------------------------+
-                                  | loads / recomposes
-                                  v
-+--------------------------------------------------------------------+
-|  APPLICATION (cel_app)                                             |
-|  - Declares CEL_App or CEL_App_Def application definition          |
-|  - Implements onStart / onReload / onEnd hooks                     |
-|  - Defines Compositions & Composable UI trees                      |
-+--------------------------------------------------------------------+
-```
+CELS 1.0 ships as a self-contained, zero-dependency static ISO C99 library behind `#include <cels/cels.h>` and the `Cel::Cels` CMake target. Applications compile as standard C99 executables (`main(void)`) with zero dynamic-library splitter macros and zero OS headers leaked into public includes.
 
 ---
 
-## 2. Creating an Application (`cel_app`)
+## 1. CMake Integration & Build Options
 
-An application requires:
-1. One or more Compositions (e.g. `WindowComposition`).
-2. The `CEL_App` declarative macro binding the root composition directly (or `CEL_App_Def` for custom hooks).
-3. Optional evaluation predicate (e.g. `WindowEval`) or custom lifecycle callbacks via `CEL_App_Def`.
+Link `Cel::Cels` via `FetchContent` or an installed `find_package(Cels CONFIG REQUIRED)` package:
 
-### Minimal Application Example (`app.c`)
-```c
-#include "cels.h"
-#include "composition/window.h"
-
-/* Declarative root: binds WindowComposition and WindowEval directly */
-CEL_App(WindowApp, WindowComposition, WindowEval);
-```
-
-### Declarative `CEL_App` Signatures
-- `CEL_App(AppName, RootComp)`: Direct 1-line root attachment.
-- `CEL_App(AppName, RootComp, EvalPred)`: Direct root attachment with lifecycle evaluation predicate.
-- `CEL_App(AppName, RootComp, EvalPred, UserData)`: Direct root attachment with evaluation and injected instance context.
-- `CEL_App_Def(AppName, ...)`: Clean designated initializers for application definition (`.onStart = OnStart, .onReload = OnReload, .onEnd = OnEnd`). Exported automatically as `CelsGetAppDef` and `CelsGetAppManifest`.
-- `CEL_App_Manifest(AppName, ...)`: Legacy alias for `CEL_App_Def`.
-
-### Root Compositions and `userData`: How, When, and Why
-
-In CELS, root compositions can be declared in two ways depending on whether they need external instance data:
-
-#### 1. Standard Root Composition (Zero Arguments - Recommended)
-Most application windows and UI trees do not need external parameters because state is hoisted locally with `cel_state(...)` or accessed via ambient context (`cel_user_data(Type)`):
-
-```c
-// Zero parameters, zero (void)userData boilerplate
-CEL_Composition(MainWindow) {
-    WindowState *win = cel_state(WindowState, { .isOpen = true });
-    WindowContent(win);
-}
-
-// In onStart:
-CEL_OnStart(App_OnStart) {
-    cel_attach(session, MainWindow);
-}
-```
-
-#### 2. Root Composition with Injected `userData` (Typed Parameter)
-When the host or application factory needs to inject specific instance data (e.g. multi-window configs, native handles, or external ECS worlds), declare the parameter directly:
-
-```c
-typedef struct ViewportConfig {
-    int cameraIndex;
-    const char *label;
-} ViewportConfig;
-
-// Typed parameter received directly
-CEL_Composition(ViewportView, ViewportConfig*, cfg) {
-    RenderCamera(cfg->cameraIndex);
-    DrawLabel(cfg->label);
-}
-
-// In onStart:
-static ViewportConfig g_mainView = { .cameraIndex = 0, .label = "Primary 3D View" };
-
-CEL_OnStart(App_OnStart) {
-    // Injects g_mainView into ViewportView via cel_attach
-    cel_attach(session, ViewportView, NULL, &g_mainView);
-}
-```
-
-#### The 5 Real-World Use Cases for `userData`:
-1. **Multi-Window / Multi-Viewport Instances**: Running the exact same composition function for multiple distinct viewports (e.g. Top, Front, Perspective cameras) with different configuration structs.
-2. **Native OS / Hardware Handles**: Injecting host platform handles (Win32 `HWND`, GLFW window, Vulkan `VkDevice`) into the root composition upon launch.
-3. **External ECS / Physics Worlds**: Passing external engine contexts (e.g. Flecs `ecs_world_t*`, Box2D `b2WorldId`) down into root compositions.
-4. **Plugin Embeddings (VST / CLAP / Game Mods)**: When CELS is embedded in a digital audio workstation or modding engine where the host provides an audio processor instance pointer.
-5. **Unit Testing & Mocking**: Passing mock backends (simulated network lag, fake file systems) to verify UI flows under test conditions.
-
----
-
-## 3. Creating a Host (`cel_host`)
-
-The host executable initializes the `CelsEngine`, runs the tick loop, forwards platform input events as state mutations, and tears down cleanly.
-
-### Minimal Host Example (`host.c`)
-```c
-#include "cels.h"
-#include "cels/engine.h"
-#include "window.h"
-#include <stdio.h>
-
-#if defined(_WIN32)
-    #include <windows.h>
-    #define SleepMs(ms) Sleep(ms)
-#else
-    #include <unistd.h>
-    #define SleepMs(ms) usleep((ms) * 1000)
-#endif
-
-/* Approach A: Standard Canonical Host (Recommended) */
-#include "host.h"
-
-int main(int argc, char **argv)
-{
-    return CelsRunHost(argc, argv);
-}
-
-/* Approach B: Custom Host Engine Loop */
-int custom_host_main(int argc, char **argv)
-{
-    (void)argc;
-    (void)argv;
-
-    /*
-     * 1. Initialize engine with workload capacity profile and app target:
-     * - CELS_PROFILE_1K: 128 KiB cache-aligned slab, up to 1,024 composables
-     * - CELS_PROFILE_512: 64 KiB L1 cache-resident slab, up to 512 composables
-     */
-    CelsEngine engine;
-    if (CelsEngineInitWithProfile(&engine, CELS_APP_TARGET, CELS_PROFILE_1K) != CELS_OK) {
-        fprintf(stderr, "[Host] Failed to initialize engine\n");
-        return 1;
-    }
-
-    printf("[Host] Engine started (CELS_PROFILE_1K: 128 KiB slab). Entering main loop...\n");
-
-    /* 2. Main loop */
-    while (!engine.shouldQuit) {
-        /* Check if application DLL was rebuilt and hot-swap if needed */
-        CelsAppRuntimeCheck(&engine);
-
-        /* Recompose all active sessions */
-        CelsEngineRecompose(&engine);
-
-        /* Example: Send targeted signal based on input / events */
-        // cel_signal(cel_get_session(&engine, "main"), WindowActionSignal, { .action = WINDOW_ACTION_TOGGLE });
-
-        SleepMs(16); /* ~60 FPS */
-    }
-
-    /* 3. Clean teardown */
-    printf("[Host] Shutting down...\n");
-    CelsEngineEnd(&engine);
-    CelsEngineDestroy(&engine);
-
-    return 0;
-}
-
-/* Approach C: Programmatic Host-to-App API & Multi-DLL Hosting */
-int multi_dll_host_main(void)
-{
-    CelsEngine engine;
-    CelsEngineInit(&engine, NULL);
-
-    /* 1. Host chooses execution mode: Immediate (continuous) vs Retained (event-driven) */
-    CelsEngineSetMode(&engine, CELS_MODE_RETAINED);
-
-    /* 2. Create secondary session for auxiliary tool/inspector window */
-    CelsSession *toolSession = CelsEngineCreateSession(&engine, "inspector", CELS_PROFILE_512);
-
-    /* 3. Bind and load independent application DLLs */
-    CelsApp mainApp;
-    CelsAppLoad(&mainApp, &engine, &engine.session, "main_app.dll");
-
-    CelsApp toolApp;
-    CelsAppLoad(&toolApp, &engine, toolSession, "tool_app.dll");
-
-    /* 4. Start applications (runs onStart and initial composition) */
-    CelsAppStart(&mainApp);
-    CelsAppStart(&toolApp);
-
-    /* 5. Main tick loop */
-    while (!engine.shouldQuit) {
-        /* Check hot-reloading for each loaded application */
-        CelsAppCheckReload(&mainApp);
-        CelsAppCheckReload(&toolApp);
-
-        /* Only recompose if any session has pending mutations, events, or hot-swaps */
-        if (CelsEngineNeedsRecompose(&engine)) {
-            CelsEngineRecompose(&engine);
-        }
-
-        SleepMs(16);
-    }
-
-    /* 6. Clean teardown */
-    CelsAppDestroy(&toolApp);
-    CelsAppDestroy(&mainApp);
-    CelsEngineDestroy(&engine);
-    return 0;
-}
-```
-
----
-
-## 4. CMake Configuration
-
-CELS provides built-in CMake helper macros: `cels_add_application` and `cels_add_host`.
-
-### Example `CMakeLists.txt`
 ```cmake
 cmake_minimum_required(VERSION 3.20)
-project(my_cels_project C)
+project(my_cels_app LANGUAGES C)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 
-# Include CELS module
-find_package(CELS REQUIRED) # Or include(path/to/cmake/Cels.cmake)
-
-# Define Application Pair (**_host executable + **_dll shared library)
-cels_add_application(
-    HOST cel_host
-    DLL cel_dll
-    HOST_SOURCES
-        src/host.c
-    APP_SOURCES
-        src/app.c
-        src/composition/window.c
-    INCLUDES
-        include
-        src
+include(FetchContent)
+FetchContent_Declare(
+    cels
+    GIT_REPOSITORY https://github.com/jackblitz/cels.git
+    GIT_TAG        dev-1.0.0
 )
+FetchContent_MakeAvailable(cels)
+
+add_executable(my_app
+    src/main.c
+    src/dashboard_ui.c
+)
+target_compile_options(my_app PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(my_app PRIVATE Cel::Cels)
 ```
 
-In CLion and IDEs, two standard run configurations are provided for each app:
-- **`**_host`**: Launches the main engine executable (`cel_host.exe`, `cel_task_host.exe`, `cel_transition_host.exe`, `cel_event_host.exe`).
-- **`**_dll`**: Recompiles the dynamic application library (`cel_dll.dll`, `cel_task_dll.dll`, `cel_transition_dll.dll`, `cel_event_dll.dll`) and displays hot-reload confirmation with exit code 0.
+### Feature Toggles & Freestanding Mode
+
+| Option / Macro | Default | Purpose |
+| :--- | :---: | :--- |
+| `CELS_ENABLE_THREADS` | `ON` | Enables multi-session `CelEngine` worker threads, `CelMutex`, and cross-thread broadcast queues. |
+| `CELS_ENABLE_TASKS` | `ON` | Enables stackful `CelTask` cooperative coroutines (`cel_wait`, `cel_yield`, `cel_await`). |
+| `CELS_NO_SERVICE_DSL` | unset | Define before `#include <cels/cels.h>` when an embedding framework provides an extended `Cel` table atop `CelsApiV1()`. |
+
+Configuring `-DCELS_ENABLE_THREADS=OFF -DCELS_ENABLE_TASKS=OFF` builds a pure freestanding ANSI C99 slot-table and ergonomics kernel with zero OS thread, fiber, or math-library dependencies.
 
 ---
 
-## 5. Hot Reloading vs. Monolithic Build Modes
+## 2. Everyday C99 Ergonomics Pillars
 
-CELS adapts automatically based on the `CELS_HOT_RELOAD` CMake option:
+### 2.1 `CelData`, `CelInit` & `cel_schema`
 
-### Hot Reload Mode (`CELS_HOT_RELOAD=ON`, default in Debug)
-- Application builds as a shared dynamic library (`cel_dll.dll` / `libcel_dll.so`).
-- Host monitors the file write timestamp via `CelsAppRuntimeCheck`.
-- When you edit and recompile `cel_dll` in CLion (Play or Build), the host:
-  1. Detects the new timestamp.
-  2. Copies the new DLL to a shadow temporary file (avoiding Windows file locks).
-  3. Reloads the symbols and refreshes lifecycle function pointers.
-  4. Triggers an immediate recompose, preserving the entire session state and slot memory!
-- On host exit, temporary shadow `.dll` files are automatically cleaned up.
+Declare structs, default values, and runtime reflection metadata (`CelStructSchema`) in one place. `CelInit` applies declared defaults while preserving explicit `0`, `0.0f`, and `false` overrides:
 
-### Monolithic Mode (`CELS_HOT_RELOAD=OFF`, default in Release)
-- Application sources are statically linked directly into `cel_host`.
-- No DLLs are created or loaded at runtime.
-- Maximum performance, zero runtime dynamic loading overhead, and simple single-executable distribution.
+```c
+#include <cels/cels.h>
+
+CelData(ServerConfig,
+    (CelStr,   host,       { "127.0.0.1", 9u }),
+    (uint32_t, port,       8080u),
+    (uint32_t, maxRetries, 3u),
+    (bool,     useTls,     true)
+);
+
+/* Zero-field trigger structs are also first-class CelData declarations: */
+CelData(ReloadRequestedSignal);
+
+void InspectConfig(void) {
+    const ServerConfig prod  = CelInit(ServerConfig);
+    const ServerConfig local = CelInit(ServerConfig, .maxRetries = 0u, .useTls = false);
+    const CelStructSchema *schema = cel_schema(ServerConfig);
+    (void)prod; (void)local; (void)schema;
+}
+```
+
+### 2.2 Scoped Bump Arenas (`CelArena`, `CelRetain`, `CelSlabArena`) & `CelString.format`
+
+- `CelString.format(...)` formats text into a 256 KiB thread-local scratch ring with zero arena parameters.
+- `CelArena { ... }` opens a scoped bump arena that unwinds automatically on `}` or early `return` via `CEL_CLEANUP` (poisoning reclaimed bytes with `0xDD` in `Debug`).
+- `CelRetain { ... }` routes surviving output allocations into the caller's enclosing arena.
+- `CelSlabArena(CEL_KB(16)) { ... }` carves a 64B-aligned fixed stack buffer with zero OS syscalls.
+- `CelMemory` (`CelMem`) manages explicit long-lived subsystem caches (`CelMemory.create()`, `CelMemory.clear(&mem)`, `CelMemory.drop(&mem)`, or `cel_auto CelMem`).
+
+```c
+CelResult BuildEndpointBanner(ServerConfig cfg, CelStr *outBanner) {
+    if (cfg.port == 0u) {
+        return CelError.report(
+            CEL_ERR_INVALID_ARG, "app.net", cel_source_here(), "Server port must be non-zero");
+    }
+
+    CelArena {
+        uint8_t *scratch = CelAllocArray(uint8_t, 1024u);
+        if (scratch == NULL) {
+            return CEL_ERR_OUT_OF_MEMORY; /* Safe: CelArena rewinds automatically */
+        }
+
+        CelRetain {
+            *outBanner = CelString.retain(CelString.format(
+                "%s://%.*s:%u", cfg.useTls ? "tls" : "tcp", CEL_STR_FMT(cfg.host), cfg.port));
+            return CEL_OK; /* scratch freed; *outBanner survives in caller's arena */
+        }
+    }
+    return CEL_OK;
+}
+```
+
+### 2.3 Generational Handles (`CEL_DEFINE_HANDLE` & `CelSlotPool`)
+
+Eliminate dangling pointers with 64-bit `{ id, generation }` handles and $O(1)$ `CelSlotPool` storage:
+
+```c
+CEL_DEFINE_HANDLE(ServerHandle)
+
+void ManageEndpoints(ServerConfig cfg) {
+    CelArena {
+        CelSlotPool pool = {0};
+        (void)CelPoolInit(&pool, NULL, ServerConfig, 64u);
+
+        const ServerHandle h = CelPoolAdd(&pool, ServerHandle, ServerConfig, &cfg);
+        const ServerConfig *live = CelPoolGet(&pool, ServerHandle, ServerConfig, h);
+        (void)live;
+
+        (void)CelPoolFree(&pool, ServerHandle, h); /* Bumps generation; stale lookups return NULL */
+    }
+}
+```
 
 ---
 
-## 6. Core Patterns & Anti-Patterns (Best for LLMs)
+## 3. Application Entry Points & Top-Down File Structure
 
-### Pattern 1: Application Pair Declaration in CMake
+Every composable `.c` file must follow **Top-Down Reading Order** and stay strictly **under 500 lines**:
+1. **Static Forward Declarations** at the top.
+2. **Public Root `CelComposition` (and `main`)** first.
+3. **Mid-Level Section `CelComposable`s** next.
+4. **Leaf Helpers & `CelTask` Definitions** at the bottom.
 
-```cmake
-# WRONG: Creating 3rd custom targets or separate app aliases
-cels_add_application(HOST my_host DLL my_dll ...)
-add_custom_target(my_app DEPENDS my_dll) # Bad! Confuses IDE configurations and generates redundant targets
+### Single-Session vs. Multi-Session Engine Loop
 
-# CORRECT: Strictly two targets per application (host and dll)
-cels_add_application(
-    HOST cel_host
-    DLL cel_dll
-    HOST_SOURCES examples/window/host.c
-    APP_SOURCES examples/window/app/app.c
-)
-```
-
-### Pattern 2: Hot-Reload Check in Host Loop
+Use `cel_auto CelSession` for single-threaded tools or embedded views, and `cel_auto CelEngine` when supervising worker sessions or cross-thread broadcasts:
 
 ```c
-// WRONG: Forgetting CelsAppRuntimeCheck in host loop
-while (!engine.shouldQuit) {
-    CelsEngineRecompose(&engine); // DLL is recompiled on disk, but never reloaded into host!
-    SleepMs(16);
+#include <cels/cels.h>
+#include <stdio.h>
+
+CelData(AppState,
+    (int32_t, ticks, 0),
+    (bool,    running, true)
+);
+CelData(TickSignal, (int32_t, delta, 1));
+
+CelComposable(StatusRow, const AppState *, st);
+
+CelComposition(AppRoot) {
+    AppState *st = cel_state(AppState);
+
+    cel_connect(TickSignal, sig) {
+        cel_mutate(st) { this->ticks += sig->delta; }
+    }
+
+    StatusRow(st);
 }
 
-// CORRECT: Call CelsAppRuntimeCheck on every tick before recomposition
-while (!engine.shouldQuit) {
-    CelsAppRuntimeCheck(&engine); // Detects DLL modification, shadow-copies, and updates lifecycle pointers
-    CelsEngineRecompose(&engine);
-    SleepMs(16);
+int main(void) {
+    cel_auto CelEngine engine = {0};
+    if (Cel.Engine.create(&engine, .profile = CEL_PROFILE_TUI_256K) != CEL_OK) {
+        CelError.print();
+        return 1;
+    }
+
+    CelSession *mainSess = Cel.Engine.mainSession(&engine);
+    Cel.Session.attachRoot(mainSess, CEL_ID("AppRoot"), AppRoot, NULL);
+
+    for (uint32_t frame = 0u; frame < 60u && !Cel.Engine.shouldQuit(&engine); ++frame) {
+        Cel.Engine.step(&engine, 16.0f);
+    }
+    return 0; /* cel_auto drops engine and runs all LIFO onDetach hooks */
+}
+
+CelComposable(StatusRow, const AppState *, st) {
+    if (Cel.State.watch(st) == NULL) { return; }
+    const CelStr line = CelString.format("Tick: %d", st->ticks);
+    printf("%.*s\n", CEL_STR_FMT(line));
 }
 ```
 
-### Pattern 3: Application Definition Export
- 
-```c
-// WRONG: Using manual symbol exports, custom structs, or boilerplate onStart
-__declspec(dllexport) void* MyCustomInit() { ... }
+---
 
-// CORRECT: Declarative root composition attachment
-CEL_App(WindowApp, WindowComposition, WindowEval);
+## 4. Pure In-Memory Hooks for External Hot-Reload Hosts
 
-// Or when custom application hooks are needed:
-// CEL_OnStart(App_OnStart) { cel_attach(session, WindowComposition); }
-// CEL_OnEnd(App_OnEnd) { /* teardown */ }
-// CEL_App_Def(WindowApp, .onStart = App_OnStart, .onReload = App_OnStart, .onEnd = App_OnEnd);
+CELS 1.0 contains zero `.dll`/`.so` loader code. External game or studio hosts orchestrate module reloads using four pure in-memory `Cel.Session` primitives:
+
+1. **`Cel.Session.attachRoot(&session, rootId, newRootFn, userData)`**: Rebinds an already-mounted root key in place without resetting state.
+2. **`Cel.Session.invalidateAll(&session)`**: Marks all mounted groups dirty while keeping `FRESH_MOUNT` cleared so lifecycle callback pointers refresh non-destructively.
+3. **`Cel.Session.visitStates(&session, visitor, userData)` & `Cel.Session.hydrateState(&session, pathKey, typeId, payload)`**: Snapshot and restore state cells through validated double-buffered staging.
+4. **Automatic `CelSchema` Migration + `Cel.Session.setMigrateHook(&session, hook, userData)`**: Resized `CelData` state structs automatically seed new field defaults and copy unchanged non-pointer fields by `(name, kind, size)`.
+
+---
+
+## 5. Optional C++20 Private-Bridge Overlay (`<cels/cels.hpp>`)
+
+When wrapping C++-native third-party SDKs inside strictly `PRIVATE` `src/*_bridge.cpp` adapters compiled with `-std=c++20 -fno-exceptions -fno-rtti`, include `<cels/cels.hpp>` for zero-ABI-change RAII wrappers:
+
+```cpp
+#include <cels/cels.hpp>
+
+void RunBridgeStep(CelSession *session, AppState *liveState) {
+    cels::Arena scratch;
+    const CelStr tag = CelString.retain(CelString.format("bridge-v%s", CelsGetVersionString()));
+    (void)tag;
+
+    cels::mutate(liveState, [](AppState &next) {
+        next.ticks += 1;
+    });
+    (void)Cel.Session.step(session, 16.0f);
+}
 ```
 
+---
+
+## 6. Verification Checklist
+
+- Build and run tests in **both `Debug` and `Release`** (keeping `#ifdef NDEBUG #undef NDEBUG #endif` at the top of every test `.c`/`.cpp` file).
+- Enforce `-std=c99 -Wall -Wextra -Wpedantic -Werror` and run `cmake -DREPO_ROOT=. -P cmake/check_line_limits.cmake` so every source/header file stays strictly `< 500` lines.

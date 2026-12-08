@@ -1,319 +1,195 @@
-# Compositions & the Tree Hierarchy
+# 02. Compositions & the Tree Hierarchy
 
-In CELS, your entire user interface or simulation hierarchy is declared as a tree of pure C functions. Unlike traditional object-oriented UI systems that allocate heavy widget objects on the heap, CELS represents nodes directly in an efficient **Slot Table** (a cache-aligned gap buffer).
-
-This guide explains how to construct trees, pass parameters (props), handle conditional rendering, and leverage CELS's slot-skipping optimizations.
+In CELS 1.0, user interfaces, terminal dashboards, and scene hierarchies are written as trees of pure ISO C99 functions. Instead of allocating heap widget objects, CELS records mounted calls inside a cache-aligned **Slot Table** (`CelSlotGroup`), automatically skipping unchanged subtrees in $O(1)$ and tearing down omitted branches in LIFO order.
 
 ---
 
-## 1. Compositions vs. Composables
+## 1. `CelComposition` vs. `CelComposable`
 
-CELS divides tree nodes into two tiers:
+CELS separates tree functions into two roles:
 
-| Concept | Macro | Purpose | Typical Scope |
+| Role | Zone-1 Macro | Purpose | Typical Scope |
 | :--- | :--- | :--- | :--- |
-| **Composition** | `CEL_Composition` | Top-level subtree root. Controls root lifecycle and attachment. | 1 per window, screen, or independent scene. |
-| **Composable** | `CEL_Composable` | Reusable building block. Mounts under an active parent. | Buttons, cards, toolbars, panels, layouts. |
+| **Composition** | `CelComposition` | Top-level root attached to a `CelSession` via `Cel.Session.attachRoot`. | 1 per window, screen, tool workspace, or worker session. |
+| **Composable** | `CelComposable` | Reusable child node accepting `0..4` memoized parameters under an active parent. | Panels, toolbars, rows, cards, gauges, badges. |
 
 ```
-Session (CelsSession)
- └── Composition: WindowComposition (Root Node)
-      ├── Composable: HeaderBar("Dashboard")
-      └── Composable: MainPanel(contentData)
-           ├── Composable: UserCard(user)
-           └── if (showBadge) Composable: StatusBadge()
-```
-
----
-
-## 2. Declaring and Attaching Compositions
-
-A **Composition** is the root entry point of an independent tree. It is attached to a `CelsSession` and can define an evaluation predicate (`CEL_Evaluation`) to determine when the entire subtree should close.
-
-Here is the pattern used in [`examples/window/app/composition/window.c`](file:///D:/cels-workspace/library/cels/examples/window/app/composition/window.c):
-
-```c
-#include "cels.h"
-#include <stdio.h>
-
-/* Evaluation predicate: runs before every recomposition tick (clean zero-parameter form) */
-CEL_Evaluation(WindowEval) {
-    const WindowState *state = cel_get_state(WindowState);
-    /* If isOpen is false, teardown the entire tree */
-    return (state == NULL || state->isOpen);
-}
-
-/* Root composition function */
-CEL_Composition(WindowComposition) {
-    WindowState *win = cel_remember_state(WindowState, {
-        .isOpen = true,
-        .showBadge = true,
-        .width = 800,
-        .height = 600
-    });
-
-    WindowContent(win);
-}
-
-/* Attach directly to the session in onStart */
-CEL_OnStart(App_OnStart) {
-    cel_attach(session, WindowComposition, WindowEval);
-}
-```
-
-> [!NOTE]
-> If `lifecycleEval` returns `false`, CELS tears down every child composable, unmounts all resources in reverse order, and notifies the host engine that this composition has finished.
-
----
-
-## 3. Root Compositions & `userData`: How, When, and Why
-
-Root compositions are the boundary between the external host engine (or operating system) and the reactive CELS component hierarchy. Understanding how and when to pass external context is essential for clean native architecture.
-
-### The Three Signature Styles of `CEL_Composition`
-
-CELS provides three flexible signatures for `CEL_Composition`:
-
-```c
-/* 1. Zero-Parameter (Standard) - Zero boilerplate, eliminates unused parameter warnings */
-CEL_Composition(MainWindow) {
-    AppHeader();
-    DashboardView();
-}
-
-/* 2. Type-Safe Parameter Injection - Injects typed host context or configuration */
-CEL_Composition(ViewportWindow, const ViewportConfig*, cfg) {
-    printf("Mounting viewport for display: %s (Scale: %.1f)\n", cfg->displayName, cfg->dpiScale);
-    ViewportCanvas(cfg);
-}
-
-/* 3. Generic Pointer (Legacy / Universal) */
-CEL_Composition(PluginView, void *userData) {
-    PluginContext *ctx = (PluginContext*)userData;
-    ParameterPanel(ctx);
-}
-```
-
-### Passing Context into Root Compositions
-
-#### 1. In Application Modules (`CEL_App`)
-When declaring an application module, bind your root composition directly via `CEL_App`:
-
-```c
-/* Standard zero-parameter composition */
-CEL_App(MyApp, MainWindow);
-
-/* With an evaluation lifecycle predicate */
-CEL_App(MyApp, MainWindow, WindowEval);
-
-/* With custom instance userData */
-CEL_App(MyApp, ViewportWindow, NULL, &g_ViewportConfig);
-
-/* With both lifecycle predicate and instance userData */
-CEL_App(MyApp, ViewportWindow, WindowEval, &g_ViewportConfig);
-```
-
-#### 2. In Multi-Composition Host Tick Loops
-If your host dynamically spawns and manages multiple composition roots in a single session:
-
-```c
-/* Attach multiple independent window roots with distinct instance data */
-cel_attach(session, CEL_ID("Window_Left"), ViewportWindow, &configLeft);
-cel_attach(session, CEL_ID("Window_Right"), ViewportWindow, &configRight);
+CelSession (~2 KiB control block)
+ └── CelComposition: WorkspaceRoot
+      ├── CelProvider(ThemeContext, ...)
+      │    ├── CelComposable: HeaderToolbar(title)
+      │    └── CelComposable: InspectorPane(selectionState)
+      │         ├── cel_key("Tab_Props") -> PropertyRows(selectionState)
+      │         └── cel_key("Tab_Preview") -> PreviewCard(selectionState)
+      └── CelComposable: StatusFooter(statusText)
 ```
 
 ---
 
-### Architectural Choice: Ambient Session Data vs. Composition `userData`
+## 2. Top-Down File Organization
 
-CELS provides two distinct mechanisms for external host context. Choose the right tool based on architectural scope:
+Every composable `.c` file should read **top-to-bottom** from highest-level composition to smallest leaf helper (and stay strictly `< 500` lines):
 
-| Mechanism | API | Scope | Best For |
-| :--- | :--- | :--- | :--- |
-| **Ambient Session Context** | `CelsSessionSetUserData` / `cel_user_data(Type)` | Session-wide (accessible anywhere in tree) | Global engine subsystems, Vulkan/DirectX devices, Flecs ECS world, asset caches. |
-| **Composition `userData`** | `cel_root_with_data` / `cel_attach` | Per-Composition instance | Instance-specific configs, multi-window handles, plugin host state, test mocks. |
-
-#### Pattern A: Ambient Session Context (`cel_user_data`)
-Use ambient context when an external service is a singleton for the session. Any composable anywhere in the subtree can resolve it without prop-drilling:
-
-```c
-// Host setup
-CelsSessionSetUserData(session, &renderEngine);
-
-// Any composable deep in the tree:
-CEL_Composable(MeshRenderer, ModelHandle, model) {
-    RenderEngine *engine = cel_user_data(RenderEngine);
-    engine->drawMesh(model);
-}
-```
-
-#### Pattern B: Composition `userData`
-Use composition `userData` when the context is unique to a specific composition root instance.
-
-### Five Real-World Scenarios for `userData`
-
-1. **Multi-Window & Multi-Viewport Rendering**  
-   The same composition code drives multiple native windows or split-screen viewports. Each root receives its specific viewport rect, display DPI scaling, and target render texture.
-2. **Native OS & Platform Handle Injection**  
-   The host passes platform-specific display or event loop handles (e.g. Win32 `HWND`, Wayland `wl_surface*`, macOS `NSWindow*`) into the composition without polluting global engine state.
-3. **External ECS & Physics Simulations**  
-   The host simulation loop passes an isolated simulation instance (e.g. Flecs `ecs_world_t*` or Box2D `b2WorldId`) directly to the composition root.
-4. **Plugin Embeddings (Audio VST / CLAP / Game Mods)**  
-   When CELS is embedded inside a DAW host or game engine, each plugin instance receives its private host processor state or parameter bus through `userData`.
-5. **Automated Testing & Headless Mocks**  
-   Unit tests inject mock network transports, mock audio backends, or virtual file systems into the root composition without modifying production application code.
+1. **Section 1 — Forward Declarations**: Prototypes for file-local sections and leaf helpers.
+2. **Section 2 — Public Root `CelComposition` (or Entry `CelComposable`)**: Owns hoisted `cel_state`, handles `cel_connect` / `cel_subscribe` messages, provides `CelContext`, and delegates to mid-level sections.
+3. **Section 3 — Mid-Level Sections**: Cohesive visual or logical regions.
+4. **Section 4 — Leaf Helpers**: Smallest reusable rows, badges, or `CelTask` definitions.
 
 ---
 
-## 4. Declaring Composables & Passing Props
+## 3. Root Compositions & Typed `userData`
 
-Composables are standard C functions wrapped in the `CEL_Composable` macro. When invoked, CELS automatically:
-1. Pushes a group node into the slot table using a hash of the function name.
-2. Evaluates the body if dirty or mounting.
-3. Automatically pops the group node upon exit.
+`CelComposition` supports both zero-parameter roots and typed instance-pointer roots (both emit the exact `void Name(void *userData)` ABI required by `CelRootFn`, avoiding undefined function-pointer casts):
 
-### Supported Signatures (0 to 4 Typed Arguments)
+```c
+#include <cels/cels.h>
 
-Pass props down just like standard C function arguments:
+/* 1. Zero-parameter root (most common) */
+CelComposition(DashboardRoot) {
+    DashboardState *st = cel_state(DashboardState);
+    DashboardBody(st);
+}
+
+/* 2. Typed userData root for per-instance host configuration */
+typedef struct ViewportHostBind {
+    uint32_t viewportId;
+    float    dpiScale;
+} ViewportHostBind;
+
+CelComposition(ViewportRoot, const ViewportHostBind *, hostBind) {
+    if (hostBind == NULL) { return; }
+    ViewportHeader(hostBind->viewportId, hostBind->dpiScale);
+}
+```
+
+Attach one or more roots to a session with distinct `CelId` keys:
+
+```c
+ViewportHostBind leftVp  = { .viewportId = 0u, .dpiScale = 1.0f };
+ViewportHostBind rightVp = { .viewportId = 1u, .dpiScale = 2.0f };
+
+Cel.Session.attachRoot(&session, CEL_ID("Vp_Left"),  ViewportRoot, &leftVp);
+Cel.Session.attachRoot(&session, CEL_ID("Vp_Right"), ViewportRoot, &rightVp);
+```
+
+Re-calling `Cel.Session.attachRoot` with an already-mounted key updates `(rootFn, userData)` in place without destroying existing state cells. Call `Cel.Session.detachRoot(&session, CEL_ID("Vp_Right"))` to unmount a root and run all descendant `onDetach` hooks.
+
+---
+
+## 4. `CelComposable` & Automatic Parameter Memoization
+
+`CelComposable` accepts `0` to `4` typed `(Type, name)` parameter pairs:
 
 ```c
 /* 0 arguments */
-CEL_Composable(AppFooter) {
-    printf("  [Footer] System Ready.\n");
+CelComposable(DividerLine) {
+    puts("----------------------------------------");
 }
 
 /* 1 argument */
-CEL_Composable(CounterDisplay, int, count) {
-    printf("  [Counter] Current count: %d\n", count);
+CelComposable(SectionHeading, CelStr, title) {
+    printf("== %.*s ==\n", CEL_STR_FMT(title));
 }
 
 /* 2 arguments */
-CEL_Composable(UserBadge, const char*, username, int, level) {
-    printf("  [Badge] User: %s (Lvl %d)\n", username, level);
+CelComposable(MetricRow, CelStr, label, int32_t, value) {
+    const CelStr text = CelString.format("%-18.*s : %d", CEL_STR_FMT(label), value);
+    printf("%.*s\n", CEL_STR_FMT(text));
 }
 ```
 
-Calling them in a parent composition looks identical to normal C:
+### How Parameter Skipping Works
+Before running a `CelComposable` body, CELS packs its arguments into a zero-initialized struct and compares the bytes against the group's cached argument slot via `memcmp`:
+- If all argument bytes match **and** no `cel_state` watched inside its subtree is dirty, CELS skips the composable and all of its children in **$O(1)$**.
+- Pass lightweight value slices (`CelStr`, `CelBytes`), scalars, generational handles, or hoisted `const State *` pointers so `memcmp` equality accurately reflects input identity.
+
+### Multi-File `.h` / `.c` Organization
+Because `CelComposable(MetricRow, CelStr, label, int32_t, value)` emits a normal linkable C99 function `void MetricRow(CelStr label, int32_t value)`, multi-file modules declare standard C prototypes in headers:
 
 ```c
-CEL_Composition(MainView) {
-    UserBadge("Alice", 42);
-    CounterDisplay(10);
-    AppFooter();
-}
+/* metric_row.h */
+#ifndef METRIC_ROW_H
+#define METRIC_ROW_H
+#include <cels/cels.h>
+
+void MetricRow(CelStr label, int32_t value);
+
+#endif
 ```
 
 ---
 
-## 5. Multi-File Composable Architecture
+## 5. Conditional Branches & Dynamic Lists (`cel_key`)
 
-In CELS, child composables compile down to standard C functions that return `void`. You can organize them across files with zero friction:
-
-- **In Header Files (`.h`)**: Write a standard C function prototype. Zero macro overhead, zero header pollution, and immediate IDE/LSP autocomplete:
-  ```c
-  // user_card.h
-  #pragma once
-
-  /* Standard C function prototype */
-  void UserCard(const char *name, int score);
-  ```
-
-- **In Source Files (`.c`)**: Implement the function with `CEL_ComposableDef`:
-  ```c
-  // user_card.c
-  #include "user_card.h"
-  #include "cels.h"
-  #include <stdio.h>
-
-  /* Implements linkable composable with automatic slot caching */
-  CEL_ComposableDef(UserCard, const char*, name, int, score) {
-      printf("  User: %s | Score: %d\n", name, score);
-  }
-  ```
-
-> [!TIP]
-> For header-only or local single-file composables, simply use `CEL_Composable(Name, ...)` which defines a `static inline` function. Use `CEL_ComposableDef` only when separating declarations across `.h` and `.c` translation units.
-
----
-
-## 6. Conditional Rendering (`if/else`)
-
-One of CELS's greatest strengths is **native C conditional logic**. You don't need ternary wrappers, virtual DOM diffing, or custom templating engines. Just use standard `if`, `else`, and `switch` statements:
+CELS tracks child groups positionally within each parent. Whenever mutually exclusive `if / else` or `switch` branches mount *different* child subtrees—or whenever a loop renders reorderable items—wrap each branch or item in **`cel_key(...)`**:
 
 ```c
-CEL_Composable(WindowContent, WindowState*, win) {
-    Cel.State.Watch(win);
+CelComposable(DrawerContainer, const DrawerState *, drawer) {
+    if (Cel.State.watch(drawer) == NULL) { return; }
 
-    printf("Window: %dx%d\n", win->width, win->height);
-
-    /* Conditional branch */
-    if (win->showBadge) {
-        StatusBadge();
+    if (drawer->isExpanded) {
+        cel_key(CEL_ID("Drawer_Expanded")) {
+            ExpandedDrawerBody(drawer);
+        }
     } else {
-        PlaceholderNotice();
+        cel_key(CEL_ID("Drawer_Collapsed")) {
+            CollapsedDrawerRail();
+        }
     }
 }
 ```
 
-### What Happens in the Slot Table?
-
-CELS uses an internal **Gap Buffer** to track structure across frames:
-
-```
-Frame 1: showBadge == true
-[ Group: WindowContent ]
-  ├── [ Slot: win watch ]
-  └── [ Group: StatusBadge ] <── Mounted!
-
-Frame 2: showBadge == false
-[ Group: WindowContent ]
-  ├── [ Slot: win watch ]
-  └── [ Group: PlaceholderNotice ] <── StatusBadge unmounted (destructors run!)
-```
-
-1. **Mounting**: When `StatusBadge()` executes for the first time, CELS inserts a group into the slot table and invokes any attached `mount` blocks.
-2. **Skipping**: On frames where nothing changed, CELS navigates the slot table in $O(1)$ without re-evaluating unchanged subtrees.
-3. **Unmounting**: When `win->showBadge` becomes `false`, CELS skips calling `StatusBadge()`. The gap buffer reconciles the omission, detects the missing group, immediately runs its registered `unmount` cleanup handlers in reverse order, and reclaims slot memory.
-
----
-
-## 7. Loops and Dynamic Lists
-
-To render lists of items, loop over them with standard `for` loops. When rendering dynamic collections where items can be inserted or reordered, ensure sub-nodes have stable keys:
+For dynamic collections where items can insert, delete, or permute order, combine a base key with each item's stable ID via `CelKeyIndex`:
 
 ```c
-typedef struct TodoItem {
-    int id;
-    const char *title;
-} TodoItem;
-
-CEL_Composable(TodoList, const TodoItem*, items, int, count) {
-    for (int i = 0; i < count; ++i) {
-        printf("  - [%d] %s\n", items[i].id, items[i].title);
+CelComposable(TaskRowList, const TaskItem *, items, uint32_t, count) {
+    for (uint32_t i = 0u; i < count; ++i) {
+        cel_key(CelKeyIndex(CEL_ID("TaskRow"), items[i].stableId)) {
+            TaskRowCard(items[i].stableId, items[i].title);
+        }
     }
 }
 ```
 
+When items permute order, CELS relocates matching subtrees in-place via `session->reorderScratch` with zero heap allocations and preserves every child's `cel_remember` and `cel_state` memory.
+
+> [!IMPORTANT]
+> Never execute an early `return` from inside a `cel_key { ... }` or `CelProvider { ... }` block. Exit scope blocks naturally at `}` or via `break;` so the trailing `CelSessionExitGroup` step always balances the traversal stack.
+
 ---
 
-## 8. Best Practices & Pitfalls
+## 6. Subtree Dependency Injection (`CelContext` & `CelProvider`)
 
-### Do This
-- **Break UI into Focused Composables**: Keep each composable focused on a single responsibility (e.g. `Header`, `ItemList`, `ItemRow`).
-- **Pass Plain C Types as Props**: Primitive types (`int`, `float`, `const char*`) or pointers to state structs make composables easy to reason about and test.
-- **Use Standard C Prototypes in Headers**: For cross-file composables, declare `void MyWidget(...)` in `.h` and implement with `CEL_ComposableDef` in `.c` to keep headers clean and portable.
+To share theme tokens, formatting preferences, or subsystem handles across a subtree without threading extra parameters through intermediate composables, declare a `CelContext` (powered by `CelData`), provide a value-copied instance via `CelProvider`, and read it via `cel_context(Type)`:
 
-### Don't Do That
-- **Don't Create Compositions for Small Widgets**: Never make buttons or text labels a `CEL_Composition`. Compositions are top-level session roots (like windows or full screens). Everything else is a `CEL_Composable`.
-- **Don't Call Composables Outside an Active Session**: Calling a `CEL_Composable` from a random background thread or non-recomposition context will trigger an assertion:
-  ```text
-  Assertion failed: sess != NULL && "Widget called outside of an active CelsSession"
-  ```
-  Composables must always execute during a recomposition pass on the session thread.
+```c
+CelContext(UiTheme,
+    (uint32_t, accentHex, 0x3B82F6u),
+    (bool,     compact,   false)
+);
+
+CelComposable(AccentPill, CelStr, text) {
+    const UiTheme *theme = cel_context(UiTheme);
+    const uint32_t hex = (theme != NULL) ? theme->accentHex : 0x94A3B8u;
+    printf("[#%06X %.*s]\n", hex, CEL_STR_FMT(text));
+}
+
+CelComposition(SettingsScreen) {
+    CelProvider(UiTheme, .accentHex = 0x10B981u, .compact = true) {
+        AccentPill(CelStr("ACTIVE"));
+
+        /* Nested providers cleanly shadow outer providers for their subtree: */
+        CelProvider(UiTheme, .accentHex = 0xF59E0Bu, .compact = true) {
+            AccentPill(CelStr("WARNING"));
+        }
+    }
+}
+```
+
+Because `CelProvider` copies the `UiTheme` struct directly into pinned slot memory, context pointers never dangle across C stack frames, and changing a provided field automatically invalidates the provider's subtree.
 
 ---
 
 ## Next Steps
 
-Now that you understand tree structure and conditional rendering:
-- Move to [03. Reactive State Management](03-reactive-state.md) to master State Hoisting, double-buffering, and zero-string-key reactivity.
+- Proceed to [03. Reactive State Management](03-reactive-state.md) to master `CelData`-seeded `cel_state`, narrow leaf subscriptions with `Cel.State.watch(ptr)`, and staged `cel_mutate(ptr)` updates.

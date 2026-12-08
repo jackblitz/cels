@@ -1,313 +1,103 @@
 # CELS Architecture: Stackful Cooperative Fibers & Coroutine Mechanics
 
-## 1. Architectural Motivation & Stackful vs. Stackless Analysis
+## 1. Why Stackful Fibers Instead of Stackless `switch` Macros?
 
-In games, simulations, and interactive user interfaces, many operations are naturally multi-frame and sequential:
-- Asset loading and streaming pipelines.
-- Network handshakes and authentication sequences.
-- Scripted cutscenes, dialog flows, and tutorial steps.
-- Procedural animations, fade transitions, and camera shakes.
+Interactive tools, networked dashboards, and games routinely need multi-frame procedural workflows: DNS/socket handshakes with timeouts, staged asset pipelines, retry loops, and timed cutscenes.
 
-### 1.1 The Failure of Stackless Switch-Case Coroutines (Duff's Device)
+Stackless C coroutine macros based on Duff's Device (`switch (__LINE__)`) break down in real systems:
+1. **Destroyed Local Stack Frame**: Local C variables do not survive across suspension points.
+2. **Broken `switch` Control Flow**: Yielding inside an ordinary C `switch` statement collides with the hidden `case` labels.
+3. **Top-Level-Only Suspension**: Helper functions called by a coroutine cannot suspend on its behalf.
 
-Many C libraries attempt to implement coroutines using the "stackless" Duff's Device macro pattern (`#define yield case __LINE__: ...`). While lightweight, stackless coroutines impose severe restrictions:
-1. **No Local Stack Variables**: Local variables declared inside the coroutine do not persist across yields; all state must be manually hoisted into structs.
-2. **Broken Control Flow**: Yield macros cannot be placed inside nested switch statements, as the internal `case` label collides with the switch.
-3. **No Call Stack Preservation**: You cannot yield from inside a nested helper subroutine; yielding is strictly limited to the top-level macro function.
-
-### 1.2 The CELS Stackful Solution
-
-CELS implements **true stackful cooperative fibers**:
-- **Windows**: Native Win32 Fiber subsystem (`ConvertThreadToFiber`, `CreateFiberEx`, `SwitchToFiber`, `DeleteFiber`).
-- **POSIX (Linux / macOS)**: Direct `ucontext_t` machine context switching (`getcontext`, `makecontext`, `swapcontext`).
-- **Dedicated Fiber Stack**: Each task possesses its own dedicated stack ($4\text{ KiB}$ initial commit, $64\text{ KiB}$ reserved address space).
-- **Full Call-Stack Preservation**: Local variables on the C stack, nested function calls, recursive routines, loops, and switches survive intact across `cel_yield()` and `cel_wait(ms)`.
+When `CELS_ENABLE_TASKS=ON` (default), CELS 1.0 implements **true stackful cooperative coroutines (`CelTask`)** behind an opaque platform firewall:
+- Full C call frames, local variables, loops, `switch` statements, and nested helper subroutines survive intact across `cel_wait(ms)`, `cel_yield()`, and `cel_await(Type, &out[, timeoutMs])`.
+- Tasks mount directly as slot-table nodes: if their parent `CelComposable` unmounts mid-flight, CELS automatically executes `cel_cancel { ... }` and reclaims the fiber stack—eliminating zombie background callbacks.
 
 ```
-Main Thread Execution:
-[ Session Frame Loop ]
-        |
-        |--- CelsTaskStep()
-        |          |
-        |          | (Saves thread registers, switches SP/IP)
-        |          v
-        |    [ Task Fiber Stack ]
-        |    - Local variables intact
-        |    - Nested call: ResolveHost()
-        |    - cel_wait(500)
-        |          |
-        |          | (Saves fiber registers, restores thread SP/IP)
-        |          v
-        |<-- Returns to Session Frame Loop (Zero Main Thread Blocking!)
-        |
-[ Next Frame / Timer Poll ]
+Session Thread (Cel.Session.step(&session, dtMs)):
+  │
+  ├── CelTaskStep() ──► Checks wakeAtMs <= session->elapsedClockMs (0 context switch while waiting!)
+  │        │
+  │        ▼ (Saves caller registers & SP/IP; sets s_tlsActiveTask)
+  │   [ CelTask Fiber Stack ]
+  │     ├── Local C variables & nested helper calls preserved
+  │     ├── cel_wait(150u) or cel_await(AckMsg, &ack, 500u)
+  │     └── Switches back to callerFiber (0 OS thread blocking!)
+  │
+  ▼
+Continues evaluating sibling composables in the same frame step
 ```
 
 ---
 
-## 2. Platform Fiber Implementation & ABI Mechanics
+## 2. Opaque Platform Firewall & Freestanding Toggle
 
-The cooperative fiber engine is implemented in `src/platform/fiber.c` and exposed through `include/cels/runtime/fiber.h`.
+### 2.1 Zero Public OS Headers in `include/cels/`
 
-### 2.1 The Fiber Abstraction
-
-```c
-typedef void (*CelsFiberFn)(void *param);
-
-typedef struct CelsFiber CelsFiber;
-
-bool       CelsFiberInitThread(void);
-CelsFiber *CelsFiberCreate(CelsFiberFn fn, void *param, size_t commitSizeBytes, size_t reserveSizeBytes);
-void       CelsFiberSwitch(CelsFiber *targetFiber);
-void       CelsFiberDestroy(CelsFiber *fiber);
-CelsFiber *CelsFiberGetCurrent(void);
-```
-
-### 2.2 Win32 Native Fibers (`_WIN32`)
-
-On Windows, CELS binds directly to the OS kernel fiber subsystem:
+Public headers (`include/cels/task.h`) forward-declare only an opaque C99 struct:
 
 ```c
-struct CelsFiber {
-    void *nativeFiber;    /* LPVOID returned by CreateFiberEx */
-    bool  isThreadFiber;  /* True if host thread converted to fiber */
-};
-
-static CELS_THREAD_LOCAL struct CelsFiber s_threadFiber = {0};
-static CELS_THREAD_LOCAL bool s_threadFiberInitialized = false;
-
-bool CelsFiberInitThread(void)
-{
-    if (s_threadFiberInitialized) return true;
-
-    void *fiber = NULL;
-    if (!IsThreadAFiber()) {
-        fiber = ConvertThreadToFiber(NULL);
-    } else {
-        fiber = GetCurrentFiber();
-    }
-    s_threadFiber.nativeFiber = fiber;
-    s_threadFiber.isThreadFiber = true;
-    s_threadFiberInitialized = (fiber != NULL);
-    return s_threadFiberInitialized;
-}
+typedef struct CelFiber CelFiber;
 ```
 
-#### Fiber Creation & Floating Point State:
-```c
-CelsFiber *CelsFiberCreate(CelsFiberFn fn, void *param, size_t commitSizeBytes, size_t reserveSizeBytes)
-{
-    if (!CelsFiberInitThread()) return NULL;
+All OS-specific context-switching headers (`<windows.h>`, `<ucontext.h>`) are strictly isolated inside `src/platform/fiber_platform.c` and private `src/platform/fiber_internal.h`—never leaking Win32 or POSIX symbols into consumer translation units.
 
-    CelsFiber *fiber = (CelsFiber*)malloc(sizeof(CelsFiber));
-    fiber->isThreadFiber = false;
+### 2.2 Platform Backends (`src/platform/fiber_platform.c`)
 
-    DWORD flags = 0;
-#if defined(FIBER_FLAG_FLOAT_SWITCH)
-    flags = FIBER_FLAG_FLOAT_SWITCH; /* Preserve SSE/AVX floating point state */
-#endif
-
-    fiber->nativeFiber = CreateFiberEx(commitSizeBytes, reserveSizeBytes, flags,
-                                      (LPFIBER_START_ROUTINE)fn, param);
-    return fiber;
-}
-```
-
-#### Low-Latency Switch:
-`SwitchToFiber(fiber->nativeFiber)` executes a register context swap:
-- Saves caller RSP, RBP, RBX, R12-R15, and SSE control words.
-- Updates TEB (Thread Environment Block) stack limits to match the target fiber stack.
-- Restores target RSP and jumps to target RIP.
-- **Latency**: Approximately **$25 \sim 40\text{ CPU cycles}$** (far faster than an OS thread context switch, which takes $1{,}000 \sim 3{,}000\text{ cycles}$).
+- **Windows (`_WIN32`)**: Uses native Win32 Fibers (`ConvertThreadToFiber`, `CreateFiberEx` with `FIBER_FLAG_FLOAT_SWITCH` to preserve SSE/AVX vector registers, `SwitchToFiber`, `DeleteFiber`). Context switches execute in ~25–40 CPU cycles entirely in user mode.
+- **POSIX (Linux / macOS / BSD)**: Allocates `(ucontext_t, entryFn, param, 64B-aligned stack[])` in a **single contiguous block** (eliminating multi-`malloc` overhead per task) and switches registers via `swapcontext`.
+- **Freestanding Mode (`-DCELS_ENABLE_TASKS=OFF`)**: Compiles out `fiber_platform.c`'s OS includes completely so bare-metal MCU and single-threaded embedded builds link zero fiber or `ucontext` symbols.
 
 ---
 
-### 2.3 POSIX `ucontext_t` Architecture (Linux & macOS)
+## 3. Slot-Pinned Task State & Parameter Boxing
 
-On POSIX platforms, CELS manages fiber contexts and stacks manually:
-
-```c
-struct CelsFiber {
-    ucontext_t ctx;        /* Machine context structure (registers, signal masks) */
-    void      *stack;      /* Heap-allocated stack memory buffer */
-    size_t     stackSize;  /* Allocated stack capacity in bytes */
-    bool       isThreadFiber;
-};
-```
-
-#### Context Initialization & Trampoline:
-When creating a fiber on POSIX, a 64-bit parameter must be passed across `makecontext`'s 32-bit `int` parameters. CELS utilizes a split-word trampoline:
+Each `cel_task(TaskName, ...)` call site stores a persistent `_CelTaskBox_##TaskName` inside the session's nonmoving `dataArena` containing a `CelTaskState` header plus value-copied task parameters (`0..4` typed arguments):
 
 ```c
-static void CelsFiberTrampoline(uint32_t low, uint32_t high)
-{
-    const uintptr_t ptr = (uintptr_t)low | ((uintptr_t)high << 32);
-    CelsFiberThunk *const thunk = (CelsFiberThunk*)ptr;
-    if (thunk != NULL) {
-        CelsFiberFn fn = thunk->fn;
-        void *param = thunk->param;
-        free(thunk);
-        if (fn != NULL) fn(param);
-    }
-    s_currentFiber = &s_threadFiber;
-}
+typedef struct CelTaskStatus {
+    bool isRunning;
+    bool isDone;
+    bool isCancelled;
+} CelTaskStatus;
+
+typedef struct CelTaskState {
+    double    wakeAtMs;       /* Deterministic session->elapsedClockMs deadline */
+    CelFiber *taskFiber;      /* Lazily created coroutine stack & context       */
+    CelFiber *callerFiber;    /* Session thread return fiber                    */
+    uint64_t  groupKey;       /* Owning slot-table group key for invalidation   */
+    bool      isRunning;
+    bool      isWaitingTimer;
+    bool      isDone;
+    bool      isCancelled;
+    bool      cancelHookRan;
+    uint8_t   _pad0[3];
+} CelTaskState;
 ```
 
-Switching occurs via `swapcontext(&prev->ctx, &targetFiber->ctx)`.
+### Deep-Stack Suspension via Thread-Local Active Task
+
+During `CelTaskStep`, CELS binds `s_tlsActiveTask` and sets `session->isExecutingTask = true` (permitting safe `cel_mutate(ptr)` calls inside coroutines) before switching into `state->taskFiber`. Because `cel_wait`, `cel_yield`, `cel_await`, and `cel_task_cancel` resolve the active task from `s_tlsActiveTask` rather than hidden macro local variables, **any C99 helper function called from `cel_run` can suspend or await seamlessly**.
 
 ---
 
-## 3. Persistent Task State & Memory Geometry
+## 4. Deterministic `dtMs` Timers & Zero-Switch Waiting
 
-Every task instantiated via `cel_task(...)` retains a persistent state structure inside the session's nonmoving data arena via `cel_remember`:
+Unlike wall-clock coroutines that call `clock_gettime()` mid-frame and behave non-deterministically under debugger pauses or CI load, CELS tasks run strictly on the session's monotonic virtual clock (`session->elapsedClockMs`), advanced once per `Cel.Session.step(&session, dtMs)`:
 
-```c
-typedef struct CelsTaskState {
-    int      step;          /* Execution step / state code (0 = init, -1 = done, -2 = cancelled) */
-    uint64_t waitTimerMs;   /* Monotonic timestamp deadline for cel_wait */
-    bool     isRunning;     /* True while task is active */
-    bool     isCancelled;   /* True if task was aborted */
-    bool     isDone;        /* True if run block completed */
-    void    *taskFiber;     /* CelsFiber* executing procedural body */
-    void    *callerFiber;   /* CelsFiber* representing the session caller */
-} CelsTaskState;
-```
-
-```
-Byte Offset:
- 0          4              12       13       14   16                24                32
-+----------+---------------+--------+--------+----+-----------------+-----------------+
-|   step   |  waitTimerMs  | isRun  | isCanc |isDn|    taskFiber    |   callerFiber   |
-| (int32)  |   (uint64)    | (bool) | (bool) |(b) |  (CelsFiber*)   |  (CelsFiber*)   |
-+----------+---------------+--------+--------+----+-----------------+-----------------+
-|<--- Control Metadata --->|<------ Flags ------>|<--------- Fiber Context ---------->|
-```
-
-### Parameter Preservation (`_CelsTaskBox_##Name`)
-
-When a task declares arguments (e.g. `CEL_Task(ConnectTask, const char*, host, int, port)`), CELS wraps the state and arguments in a contiguous box struct:
-
-```c
-typedef struct _CelsTaskBox_ConnectTask {
-    CelsTaskState state;
-    const char *host;
-    int port;
-} _CelsTaskBox_ConnectTask;
-```
-
-Because `_CelsTaskBox` is allocated in the session's nonmoving arena via `cel_remember`:
-- Arguments are stored **by value** in pinned memory.
-- If the task unmounts unexpectedly, the arguments are still preserved and valid when the `cancel { ... }` block executes.
+1. **`cel_wait(150u)`**:
+   Sets `state->wakeAtMs = session->elapsedClockMs + 150.0`, marks `state->isWaitingTimer = true`, queues `state->groupKey` for next-step polling, and switches back to `state->callerFiber`.
+2. **Zero Fiber Switches While Waiting**:
+   On subsequent steps while `session->elapsedClockMs < state->wakeAtMs`, `CelTaskStep` checks the deadline on the main stack and returns in a few nanoseconds **without switching into the fiber stack**.
+3. **`cel_await(Type, &outMsg[, timeoutMs])`**:
+   Registers a `CelTaskEventWaiter` in `session->eventQueue` (with optional `deadlineMs = session->elapsedClockMs + timeoutMs`). The fiber stays suspended with zero polling switches until either a matching `cel_signal` / `cel_broadcast` wakes the waiter (`true`) or `elapsedClockMs >= deadlineMs` expires (`false`).
 
 ---
 
-## 4. Frame Stepping & Non-Blocking Timer Queues
+## 5. Unmount Teardown & `cel_cancel` Lifecycle Guarantee
 
-The interaction between the frame loop and a task is mediated by `CelsTaskStep`:
+Every mounted `CelTask` binds a slot-table `onDetach` cleanup hook. If the enclosing `CelComposable` unmounts—or stops entering the `cel_key` branch that mounts `cel_task(...)`—while the task is still in flight (`!isDone && !isCancelled`):
 
-```c
-void CelsTaskStep(CelsSession *session, CelsTaskState *state, uint64_t key,
-                  CelsFiberFn fiberFn, void *param)
-{
-    if (state == NULL || state->isCancelled || state->isDone) {
-        return;
-    }
-
-    /* 1. Timer Poll Check */
-    if (CelsTaskShouldWait(session, state, key)) {
-        return; /* Deadline has not expired; do not switch into fiber */
-    }
-
-    CelsFiberInitThread();
-
-    /* 2. Lazy Fiber Allocation */
-    if (state->taskFiber == NULL) {
-        state->taskFiber = CelsFiberCreate(fiberFn, param, 4096, 65536);
-        if (state->taskFiber == NULL) return;
-    }
-
-    /* 3. Switch into Task Fiber */
-    state->callerFiber = CelsFiberGetCurrent();
-    state->isRunning = true;
-    if (session != NULL) {
-        session->isExecutingTask = true; /* Permits cel_mutate calls inside tasks */
-    }
-
-    CelsFiberSwitch((CelsFiber*)state->taskFiber);
-
-    if (session != NULL) {
-        session->isExecutingTask = false;
-    }
-
-    /* 4. Cleanup if Fiber Completed or Cancelled */
-    if (state->isDone || state->isCancelled) {
-        if (state->taskFiber != NULL) {
-            CelsFiberDestroy((CelsFiber*)state->taskFiber);
-            state->taskFiber = NULL;
-        }
-    }
-}
-```
-
-### 4.1 Monotonic Timer Poll Mechanics (`cel_wait`)
-
-When a task executes `cel_wait(100)`:
-1. `CelsTaskWait` computes deadline: `state->waitTimerMs = CelsGetTimeMs() + 100`.
-2. It calls `CelsSessionInvalidateKey(session, key)`, scheduling the task for re-evaluation next frame.
-3. It switches back to `state->callerFiber`.
-4. On subsequent frames:
-   ```c
-   bool CelsTaskShouldWait(CelsSession *session, CelsTaskState *state, uint64_t key)
-   {
-       if (state->waitTimerMs > 0) {
-           const uint64_t now = CelsGetTimeMs();
-           if (now < state->waitTimerMs) {
-               if (session != NULL) {
-                   CelsSessionInvalidateKey(session, key); /* Re-queue for next frame */
-               }
-               return true; /* Fiber is NOT resumed */
-           }
-           state->waitTimerMs = 0; /* Deadline reached! */
-       }
-       return false;
-   }
-   ```
-5. While waiting, `CelsTaskStep` returns immediately without executing a fiber context switch, saving CPU registers and cache state.
-
----
-
-## 5. Lifecycle Guarantees & Unmount Teardown
-
-A core strength of CELS tasks is the **unmount cancellation guarantee**.
-
-### 5.1 The Unmount Hazard in Conventional Game Engines
-
-In standard engines, if a coroutine or async promise is launched (e.g. `DownloadFileAsync`), and the user closes the menu screen or exits to the lobby, the coroutine continues executing in the background. When it attempts to update UI widgets that have been destroyed, it triggers a null-pointer dereference or use-after-free crash.
-
-### 5.2 CELS Deterministic Cancellation
-
-In CELS, tasks are mounted as nodes in the slot table. If the parent composable stops invoking `cel_task(...)`:
-1. `CelsExitGroup` detects that the task's group was omitted.
-2. `CelsPruneSubtree` runs and encounters the task's cleanup hook registered via `CelsSessionRegisterLifecycle`.
-3. The generated cleanup handler executes:
-   ```c
-   static void _cels_task_clean_MyTask(void *instance, CelsSession *session)
-   {
-       _CelsTaskBox_MyTask *box = (_CelsTaskBox_MyTask*)instance;
-       if (box != NULL && !box->state.isDone && !box->state.isCancelled) {
-           CelsTaskCancel(&box->state);
-
-           /* Execute the cancel block in the main thread context */
-           if (session != NULL) session->isExecutingTask = true;
-           _cels_task_body_MyTask(CEL_TASK_PHASE_CANCEL, &box->state, key, box->Arg1);
-           if (session != NULL) session->isExecutingTask = false;
-       }
-
-       /* Immediately delete the OS fiber and free its stack */
-       if (box != NULL) {
-           CelsTaskCleanup(&box->state);
-       }
-   }
-   ```
-4. The `cancel { ... }` block executes with guaranteed access to its original parameters.
-5. The fiber stack is deleted, terminating execution immediately. No zombie tasks can ever outlive their composable parent.
+1. `CelPruneSubtree` fires the task's LIFO cleanup hook on the session stack.
+2. The task marks `isCancelled = true` and executes its `cel_cancel { ... }` block with full access to its boxed parameters (and `session->isExecutingTask = true`, so `cel_mutate(ptr)` cleanup transitions are 100% legal).
+3. `CelFiberDestroy` immediately releases the fiber stack, guaranteeing that **no coroutine can ever outlive its owning composition subtree or touch unmounted state**.
